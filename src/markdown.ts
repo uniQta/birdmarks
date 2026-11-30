@@ -4,7 +4,7 @@ import type { TweetData } from "@steipete/bird";
 import type { ProcessedTweet, ProcessedBookmark, LocalMedia, BookmarkFrontmatter, LinkMetadata } from "./types";
 import { processTextLinks, processTextLinksWithMeta, stripLeadingMentions } from "./links";
 import { downloadMedia, ensureAssetsDir } from "./media";
-import { bookmarkFilename, getDateFolder, sanitizeFilename } from "./state";
+import { bookmarkFilename, getDateFolder } from "./state";
 import { detectLinkType, extractLinkMetadata } from "./metadata";
 import { getMetadataWithCache } from "./metadata-cache";
 
@@ -315,7 +315,15 @@ function escapeYamlString(str: string): string {
     .replace(/\n/g, "\\n");
 }
 
-// Shared helper for formatting article content in tweets
+// Shared filename for every article writer and bookmark link.
+export function articleFilename(tweet: Pick<TweetData, "id">): string {
+  // bird exposes the source tweet ID but not the article ID. A stable numeric
+  // key avoids title collisions, transliteration loss and renamed titles.
+  if (!/^\d+$/.test(tweet.id)) throw new Error("Invalid article source tweet ID");
+  return `article-${tweet.id}.md`;
+}
+
+// Shared helper for formatting article content in tweets.
 function formatArticleContent(tweet: ProcessedTweet, prefix: string = ""): string[] {
   if (!tweet.article) return [];
   const lines: string[] = [];
@@ -325,7 +333,7 @@ function formatArticleContent(tweet: ProcessedTweet, prefix: string = ""): strin
     lines.push(`${prefix}> ${tweet.article.previewText}`);
   }
   lines.push(`${prefix}`);
-  lines.push(`${prefix}[Read full article](articles/${sanitizeFilename(tweet.article.title).slice(0, 100)}.md)`);
+  lines.push(`${prefix}[Read full article](articles/${articleFilename(tweet)})`);
   return lines;
 }
 
@@ -604,11 +612,8 @@ async function generateArticleMarkdown(
   const articleText = await processTextLinks(tweet.text);
   lines.push(articleText);
 
-  // Sanitize title for filename
-  const safeTitle = sanitizeFilename(title).slice(0, 100); // Limit length
-
   return {
-    filename: `${safeTitle}.md`,
+    filename: articleFilename(tweet),
     content: lines.join("\n"),
   };
 }
@@ -755,6 +760,7 @@ export async function writeBookmarkMarkdown(
     // Adjust asset paths when using date folders (two levels deeper: yyyy/mm/)
     if (opts.useDateFolders) {
       body = body.replace(/\!\[\]\(assets\//g, "![](../../assets/");
+      body = body.replace(/(\[Read full article\]\()articles\//g, "$1../../articles/");
     }
   }
 
@@ -791,7 +797,7 @@ export async function writeArticleFromTweet(
   const articlePath = join(outputDir, ARTICLES_DIR, articleResult.filename);
 
   // Check if already exists. First writer wins for folder inheritance —
-  // if the same article slug is referenced from two bookmarks in different
+  // if the same source tweet is referenced from two bookmarks in different
   // folders, whichever runs first sets the folder.
   if (await Bun.file(articlePath).exists()) {
     return null;
@@ -834,6 +840,7 @@ export function generateRepliesSection(
   // Adjust asset paths when using date folders (two levels deeper: yyyy/mm/)
   if (useDateFolders) {
     markdown = markdown.replace(/\!\[\]\(assets\//g, "![](../../assets/");
+    markdown = markdown.replace(/(\[Read full article\]\()articles\//g, "$1../../articles/");
   }
 
   return markdown;

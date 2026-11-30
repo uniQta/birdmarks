@@ -26,6 +26,21 @@ same page budget. `--only-new` by itself retains its interrupted-phase resume
 behavior. To retain direct quotes without deeper quote nesting, use
 `--quote-depth 1`; author thread expansion is independent of that setting.
 
+## Article filenames
+
+New article exports use `articles/article-<source-tweet-id>.md`. Both the article
+writer and bookmark links use the same filename, including quoted and thread
+tweets and date-folder exports. Titles remain in article headings. The pinned
+bird API exposes the source tweet ID but not the article ID; references to the
+same source tweet reuse one file, while different source tweets stay separate.
+Title changes, Japanese-only titles and the former 100-character truncation no
+longer cause filename collisions. Existing ID-named files are kept on re-export.
+
+Legacy title-named files and existing bookmark links are left unchanged. A new
+export does not reuse a legacy file by title because that file may belong to a
+different article. Previously skipped articles require fetching their source
+tweets again; renaming a legacy file cannot recover missing content.
+
 ## Bounded network concurrency
 
 Media downloads and t.co link resolution share a limit of three concurrent

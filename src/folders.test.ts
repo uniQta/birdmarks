@@ -170,6 +170,17 @@ Some text.
     expect(updated).toContain('folder: "Travel"');
   });
 
+  test("propagates folders through date-folder links to ID-named articles", async () => {
+    const id = "12345678901234567";
+    await Bun.write(join(tempDir, `2025/01/15-alice-${id}.md`),
+      `---\nid: "${id}"\n---\n\n[Read full article](../../articles/article-${id}.md)\n`);
+    const article = join(tempDir, "articles", `article-${id}.md`);
+    await Bun.write(article, "# Article\n\nBody\n");
+    const stats = await backfillFolderField(tempDir, { [id]: "Travel" }, { useDateFolders: true });
+    expect(stats.taggedArticles).toBe(1);
+    expect(await Bun.file(article).text()).toContain('folder: "Travel"');
+  });
+
   test("first-folder-wins for articles linked from two bookmarks", async () => {
     const bookmark1 = `---
 id: "11111111111111111"

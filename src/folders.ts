@@ -224,7 +224,7 @@ export async function backfillFolderField(
   };
 
   const tweetIdRegex = /-(\d{15,25})\.md$/;
-  const articleLinkRegex = /\]\(articles\/([^)]+\.md)\)/g;
+  const articleLinkRegex = /\]\((?:\.\.\/\.\.\/)?articles\/([^/\\)]+\.md)\)/g;
   const articleFolderAssigned = new Map<string, string>(); // article path → folder (first writer wins)
 
   const glob = new Bun.Glob(pattern);
