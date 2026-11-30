@@ -5,7 +5,7 @@ import type { ProcessedTweet, ProcessedBookmark, LocalMedia, BookmarkFrontmatter
 import { processTextLinks, processTextLinksWithMeta, stripLeadingMentions } from "./links";
 import { downloadMedia, ensureAssetsDir } from "./media";
 import { bookmarkFilename, getDateFolder, sanitizeFilename } from "./state";
-import { extractLinkMetadata } from "./metadata";
+import { detectLinkType, extractLinkMetadata } from "./metadata";
 import { getMetadataWithCache } from "./metadata-cache";
 
 const ARTICLES_DIR = "articles";
@@ -339,24 +339,23 @@ export async function processTweet(
   outputDir: string,
   options?: ProcessTweetOptions
 ): Promise<ProcessedTweet> {
-  // Process text (unescape, resolve links)
-  const textResult = await processTextLinksWithMeta(tweet.text);
-
-  // Download media (or use original URLs if skipMedia is true)
-  let localMedia: LocalMedia[] = [];
-  if (tweet.media && tweet.media.length > 0) {
-    if (options?.skipMedia) {
-      // Use original URLs as placeholder (existing ![](localPath) syntax works)
-      localMedia = tweet.media.map((m) => ({
-        type: m.type,
-        localPath: m.url,
-        originalUrl: m.url,
-      }));
-    } else {
+  // Link resolution and media transfer are independent. Both share a bounded
+  // network budget, even when multiple thread tweets are being processed.
+  const [textResult, localMedia] = await Promise.all([
+    processTextLinksWithMeta(tweet.text),
+    (async (): Promise<LocalMedia[]> => {
+      if (!tweet.media?.length) return [];
+      if (options?.skipMedia) {
+        return tweet.media.map((m) => ({
+          type: m.type,
+          localPath: m.url,
+          originalUrl: m.url,
+        }));
+      }
       await ensureAssetsDir(outputDir);
-      localMedia = await downloadMedia(tweet.media, outputDir);
-    }
-  }
+      return downloadMedia(tweet.media, outputDir);
+    })(),
+  ]);
 
   // Recursively process quoted tweet if present
   let processedQuotedTweet: ProcessedTweet | undefined;
@@ -718,17 +717,10 @@ export async function writeBookmarkMarkdown(
       // If we already have OG metadata from link resolution, use it for articles
       // For GitHub, we need to fetch from the API
       const metadata = await getMetadataWithCache(outputDir, url, async (u) => {
-        const fetched = await extractLinkMetadata(u);
-        // If we have pre-fetched OG metadata and this is an article, merge it
-        if (resolved.ogMetadata && fetched.type === "article") {
-          return {
-            ...fetched,
-            title: fetched.title || resolved.ogMetadata.title,
-            description: fetched.description || resolved.ogMetadata.description,
-            site: fetched.site || resolved.ogMetadata.site,
-          };
+        if (resolved.ogMetadata && detectLinkType(u) === "article") {
+          return { ...resolved.ogMetadata, url: u, type: "article" };
         }
-        return fetched;
+        return extractLinkMetadata(u);
       });
       linkMetadata.push(metadata);
     } catch {

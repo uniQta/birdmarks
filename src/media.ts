@@ -1,4 +1,5 @@
-import { join, basename } from "path";
+import { join, basename, resolve } from "path";
+import { networkWork } from "./network-work";
 import { mkdir } from "fs/promises";
 import type { LocalMedia } from "./types";
 
@@ -14,6 +15,7 @@ interface TweetMedia {
 }
 
 const ASSETS_DIR = "assets";
+const inFlight = new Map<string, Promise<void>>();
 
 export async function ensureAssetsDir(outputDir: string): Promise<void> {
   const assetsPath = join(outputDir, ASSETS_DIR);
@@ -24,9 +26,7 @@ export async function downloadMedia(
   media: TweetMedia[],
   outputDir: string
 ): Promise<LocalMedia[]> {
-  const results: LocalMedia[] = [];
-
-  for (const item of media) {
+  const results = await Promise.all(media.map(async (item): Promise<LocalMedia | undefined> => {
     try {
       let url: string;
       let filename: string;
@@ -59,39 +59,38 @@ export async function downloadMedia(
       const localPath = join(ASSETS_DIR, filename);
       const fullPath = join(outputDir, localPath);
 
-      // Check if already downloaded
-      if (await Bun.file(fullPath).exists()) {
-        results.push({
-          type: item.type,
-          localPath,
-          originalUrl: item.url,
+      // Share concurrent requests for the same destination (e.g. a quote also
+      // present in the thread) so they cannot write the same asset together.
+      const key = resolve(fullPath);
+      let pending = inFlight.get(key);
+      if (!pending) {
+        pending = networkWork(async () => {
+          if (await Bun.file(fullPath).exists()) return;
+          const response = await fetch(url, {
+            signal: AbortSignal.timeout(60000),
+          });
+          if (!response.ok) throw new Error(`Failed to download media: ${url} (${response.status})`);
+          const buffer = await response.arrayBuffer();
+          await Bun.write(fullPath, buffer);
         });
-        continue;
+        inFlight.set(key, pending);
+      }
+      try {
+        await pending;
+      } finally {
+        if (inFlight.get(key) === pending) inFlight.delete(key);
       }
 
-      // Download
-      const response = await fetch(url, {
-        signal: AbortSignal.timeout(60000), // 60s timeout for videos
-      });
-
-      if (!response.ok) {
-        console.warn(`Failed to download media: ${url} (${response.status})`);
-        continue;
-      }
-
-      const buffer = await response.arrayBuffer();
-      await Bun.write(fullPath, buffer);
-
-      results.push({
+      return {
         type: item.type,
         localPath,
         originalUrl: item.url,
-      });
+      };
     } catch (error) {
       console.warn(`Error downloading media: ${error}`);
       // Continue with other media
     }
-  }
+  }));
 
-  return results;
+  return results.filter((item): item is LocalMedia => item !== undefined);
 }

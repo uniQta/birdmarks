@@ -26,7 +26,17 @@ same page budget. `--only-new` by itself retains its interrupted-phase resume
 behavior. To retain direct quotes without deeper quote nesting, use
 `--quote-depth 1`; author thread expansion is independent of that setting.
 
+## Bounded network concurrency
+
+Media downloads and t.co link resolution share a limit of three concurrent
+jobs across original, thread and quoted tweets. Link resolution overlaps media
+downloads; output order and sequential bookmark processing are preserved.
+Concurrent downloads to the same asset path are shared, and saved assets are
+skipped. Article OG metadata already obtained during link resolution is reused
+when writing Markdown. X API calls and the two-second page delay are unchanged.
+
 ## Optional compensation for short first bookmark pages
+
 
 The pinned bird package supports `BIRD_BOOKMARKS_HEAD_COUNT_OFFSET` (default `0`). Set `2` to request count 22 instead of 20 only when no cursor is supplied:
 

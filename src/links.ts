@@ -1,6 +1,7 @@
 // Link resolution: resolve redirects, fetch page titles, extract OG metadata
 
 import { parseOGTags } from "./metadata";
+import { networkWork } from "./network-work";
 import type { LinkMetadata, ResolvedUrl } from "./types";
 
 interface ResolvedLink {
@@ -189,9 +190,10 @@ export async function processTextLinksWithMeta(text: string, skipLinkResolution:
   // Dedupe URLs
   const uniqueUrls = [...new Set(urls)];
 
-  // Resolve each t.co URL
-  for (const url of uniqueUrls) {
-    const resolved = await resolveLink(url);
+  // Fetch concurrently, then apply replacements in original order.
+  const resolutions = await Promise.all(uniqueUrls.map(url => networkWork(() => resolveLink(url))));
+  for (const [index, url] of uniqueUrls.entries()) {
+    const resolved = resolutions[index]!;
 
     // Reset regex state (global flag issue)
     TWITTER_MEDIA_URL_REGEX.lastIndex = 0;
