@@ -9,8 +9,8 @@ Export your Twitter/X bookmarks to markdown files with full thread expansion, me
 ## Patched bird dependency and CI
 
 This branch pins a built `@steipete/bird` 0.9.0 package from
-[uniQta/bird v0.9.0-visibility.1](https://github.com/uniQta/bird/releases/tag/v0.9.0-visibility.1),
-built from commit `4d9363db5d7bc14bc0ae1d5c9ea669848856c0f1`.
+[uniQta/bird v0.9.0-visibility.2](https://github.com/uniQta/bird/releases/tag/v0.9.0-visibility.2),
+built from commit `072c8759315821f15af13c25eee32eca1ed87e0d`.
 It includes the upstream timeline visibility fix tracked in
 [rymalia/bird#3](https://github.com/rymalia/bird/pull/3), so visibility-wrapped
 posts reach the existing text and media export pipeline. Both lockfiles pin
@@ -25,6 +25,20 @@ phase saved a cursor, and permits one page. The new and old phases share the
 same page budget. `--only-new` by itself retains its interrupted-phase resume
 behavior. To retain direct quotes without deeper quote nesting, use
 `--quote-depth 1`; author thread expansion is independent of that setting.
+
+## Optional compensation for short first bookmark pages
+
+The pinned bird package supports `BIRD_BOOKMARKS_HEAD_COUNT_OFFSET` (default `0`). Set `2` to request count 22 instead of 20 only when no cursor is supplied:
+
+```sh
+BIRD_BOOKMARKS_HEAD_COUNT_OFFSET=2 birdmarks ./bookmarks -N --max-pages 2
+```
+
+This addresses observed X responses where a cursorless request returns two fewer posts, while cursor-based pages return the requested count. On 2026-11-30, count 3 through 22 returned count minus two posts; following each Bottom cursor continued after the last returned post without gaps or duplicates. The first page remained at 18 posts after 20 saved bookmarks were individually removed. This is an opt-in workaround because other accounts or future API versions may behave differently.
+
+With offset 2, cursorless pages request 22 and resumed pages still request 20. Every returned post is processed before advancing the page cursor; if X changes to return all 22, up to two extra posts (and their associated content/media requests) may be processed. No returned posts are discarded. Page limits and cursor saving are unchanged. Unset the variable or set it to `0` to disable compensation. This only affects the main bookmark timeline; folders and likes are unaffected.
+
+The dependency update was built locally; tests were not run for this change at the user's request.
 
 ## Installation
 

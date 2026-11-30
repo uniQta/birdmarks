@@ -24,6 +24,6 @@
     "typescript": "^5"
   },
   "dependencies": {
-    "@steipete/bird": "https://github.com/uniQta/bird/releases/download/v0.9.0-visibility.1/steipete-bird-0.9.0.tgz"
+    "@steipete/bird": "https://github.com/uniQta/bird/releases/download/v0.9.0-visibility.2/steipete-bird-0.9.0.tgz"
   }
 }
