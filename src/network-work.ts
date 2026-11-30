@@ -1,4 +1,4 @@
-// Media and link resolution share a budget across all thread/quote processing.
+// Separate budgets, each shared across all thread/quote processing.
 // X API pagination and its existing delays are managed separately.
 export function createLimiter(concurrency: number) {
   if (!Number.isInteger(concurrency) || concurrency < 1) {
@@ -13,7 +13,9 @@ export function createLimiter(concurrency: number) {
     return new Promise<T>((resolve, reject) => {
       queue.push(() => {
         active++;
-        void Promise.resolve().then(task).then(resolve, reject).finally(() => {
+        // Begin work as soon as its slot is granted, including when another
+        // limiter wraps this one. The async wrapper also catches sync throws.
+        void (async () => task())().then(resolve, reject).finally(() => {
           active--;
           next();
         });
@@ -23,4 +25,7 @@ export function createLimiter(concurrency: number) {
   };
 }
 
-export const networkWork = createLimiter(3);
+export const mediaWork = createLimiter(3);
+// Acquire this before mediaWork: queued videos must not occupy media slots.
+export const videoWork = createLimiter(2);
+export const linkWork = createLimiter(2);

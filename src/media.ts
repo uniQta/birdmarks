@@ -1,5 +1,5 @@
 import { join, basename, resolve } from "path";
-import { networkWork } from "./network-work";
+import { mediaWork, videoWork } from "./network-work";
 import { mkdir } from "fs/promises";
 import type { LocalMedia } from "./types";
 
@@ -26,71 +26,82 @@ export async function downloadMedia(
   media: TweetMedia[],
   outputDir: string
 ): Promise<LocalMedia[]> {
-  const results = await Promise.all(media.map(async (item): Promise<LocalMedia | undefined> => {
-    try {
-      let url: string;
-      let filename: string;
+  // Start one actual MP4 transfer first, retaining the order of all remaining
+  // items. Store results by input index so Markdown keeps its original order.
+  const order = media.map((item, index) => ({ item, index }));
+  const video = order.findIndex(({ item }) => (item.type === "video" || item.type === "animated_gif") && item.videoUrl);
+  if (video > 0) order.unshift(order.splice(video, 1)[0]!);
+  const results: Array<LocalMedia | undefined> = new Array(media.length);
+  await Promise.all(order.map(async ({ item, index }) => {
+    results[index] = await downloadOne(item, outputDir);
+  }));
+  return results.filter((item): item is LocalMedia => item !== undefined);
+}
 
-      if (item.type === "video" || item.type === "animated_gif") {
-        // For videos, try to get the highest quality mp4
-        if (item.videoUrl) {
-          url = item.videoUrl;
-          filename = basename(new URL(url).pathname);
-        } else {
-          // Fallback to preview image
-          url = item.url;
-          filename = basename(new URL(url).pathname);
-        }
+async function downloadOne(item: TweetMedia, outputDir: string): Promise<LocalMedia | undefined> {
+  try {
+    let url: string;
+    let filename: string;
+
+    if (item.type === "video" || item.type === "animated_gif") {
+      // For videos, try to get the highest quality mp4
+      if (item.videoUrl) {
+        url = item.videoUrl;
+        filename = basename(new URL(url).pathname);
       } else {
-        // For photos, get the original size
-        // Twitter URLs often have size params, get the largest
-        url = item.url.replace(/&name=\w+/, "&name=large");
-        if (!url.includes("name=")) {
-          url = url + (url.includes("?") ? "&" : "?") + "name=large";
-        }
+        // Fallback to preview image
+        url = item.url;
         filename = basename(new URL(url).pathname);
       }
-
-      // Ensure unique filename
-      if (!filename || filename === "/") {
-        filename = `media_${Date.now()}_${Math.random().toString(36).slice(2)}.jpg`;
+    } else {
+      // For photos, get the original size
+      // Twitter URLs often have size params, get the largest
+      url = item.url.replace(/&name=\w+/, "&name=large");
+      if (!url.includes("name=")) {
+        url = url + (url.includes("?") ? "&" : "?") + "name=large";
       }
-
-      const localPath = join(ASSETS_DIR, filename);
-      const fullPath = join(outputDir, localPath);
-
-      // Share concurrent requests for the same destination (e.g. a quote also
-      // present in the thread) so they cannot write the same asset together.
-      const key = resolve(fullPath);
-      let pending = inFlight.get(key);
-      if (!pending) {
-        pending = networkWork(async () => {
-          if (await Bun.file(fullPath).exists()) return;
-          const response = await fetch(url, {
-            signal: AbortSignal.timeout(60000),
-          });
-          if (!response.ok) throw new Error(`Failed to download media: ${url} (${response.status})`);
-          const buffer = await response.arrayBuffer();
-          await Bun.write(fullPath, buffer);
-        });
-        inFlight.set(key, pending);
-      }
-      try {
-        await pending;
-      } finally {
-        if (inFlight.get(key) === pending) inFlight.delete(key);
-      }
-
-      return {
-        type: item.type,
-        localPath,
-        originalUrl: item.url,
-      };
-    } catch (error) {
-      console.warn(`Error downloading media: ${error}`);
-      // Continue with other media
+      filename = basename(new URL(url).pathname);
     }
-  }));
 
-  return results.filter((item): item is LocalMedia => item !== undefined);
+    // Ensure unique filename
+    if (!filename || filename === "/") {
+      filename = `media_${Date.now()}_${Math.random().toString(36).slice(2)}.jpg`;
+    }
+
+    const localPath = join(ASSETS_DIR, filename);
+    const fullPath = join(outputDir, localPath);
+
+    // Share concurrent requests for the same destination (e.g. a quote also
+    // present in the thread) so they cannot write the same asset together.
+    const key = resolve(fullPath);
+    let pending = inFlight.get(key);
+    if (!pending) {
+      const transfer = () => mediaWork(async () => {
+        if (await Bun.file(fullPath).exists()) return;
+        const response = await fetch(url, {
+          signal: AbortSignal.timeout(60000),
+        });
+        if (!response.ok) throw new Error(`Failed to download media: ${url} (${response.status})`);
+        const buffer = await response.arrayBuffer();
+        await Bun.write(fullPath, buffer);
+      });
+      const video = (item.type === "video" || item.type === "animated_gif") && item.videoUrl;
+      pending = video ? videoWork(transfer) : transfer();
+      inFlight.set(key, pending);
+    }
+    try {
+      await pending;
+    } finally {
+      if (inFlight.get(key) === pending) inFlight.delete(key);
+    }
+
+    return {
+      type: item.type,
+      localPath,
+      originalUrl: item.url,
+    };
+  } catch (error) {
+    console.warn(`Error downloading media: ${error}`);
+    // Continue with other media
+  }
 }

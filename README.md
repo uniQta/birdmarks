@@ -43,9 +43,17 @@ tweets again; renaming a legacy file cannot recover missing content.
 
 ## Bounded network concurrency
 
-Media downloads and t.co link resolution share a limit of three concurrent
-jobs across original, thread and quoted tweets. Link resolution overlaps media
-downloads; output order and sequential bookmark processing are preserved.
+Media downloads have a limit of three concurrent jobs; t.co link resolution
+uses an independent limit of two, including redirect following and destination
+page title/OG retrieval. Each budget is shared across original, thread and
+quoted tweets. One MP4 video or animated GIF, when present, is scheduled first
+within each media list; all other items retain their scheduling order. Link
+resolution overlaps media downloads; output order and sequential bookmark
+processing are preserved.
+At most two of the three media slots may transfer MP4 video/animated GIF data
+at once. Videos waiting for that budget do not occupy a media slot, so images
+can continue even when several videos are queued. Preview-image fallbacks
+are treated as images.
 Concurrent downloads to the same asset path are shared, and saved assets are
 skipped. Article OG metadata already obtained during link resolution is reused
 when writing Markdown. X API calls and the two-second page delay are unchanged.

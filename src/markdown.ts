@@ -347,8 +347,8 @@ export async function processTweet(
   outputDir: string,
   options?: ProcessTweetOptions
 ): Promise<ProcessedTweet> {
-  // Link resolution and media transfer are independent. Both share a bounded
-  // network budget, even when multiple thread tweets are being processed.
+  // Link resolution and media transfer are independent, each with a bounded
+  // budget shared across all thread tweets being processed.
   const [textResult, localMedia] = await Promise.all([
     processTextLinksWithMeta(tweet.text),
     (async (): Promise<LocalMedia[]> => {

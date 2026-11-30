@@ -115,3 +115,125 @@ test("saving an article link reuses OG metadata fetched during link resolution",
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test("five media jobs start video first and refill each free slot without reordering results", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "birdmarks-video-first-"));
+  const originalFetch = globalThis.fetch;
+  const gates = Array.from({ length: 5 }, () => Promise.withResolvers<void>());
+  const started = Array.from({ length: 5 }, () => Promise.withResolvers<void>());
+  const calls: number[] = [];
+  let pending: ReturnType<typeof downloadMedia> | undefined;
+  try {
+    await mkdir(join(directory, "assets"));
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const index = Number(new URL(String(input)).pathname.match(/\d+/)![0]);
+      calls.push(index);
+      started[calls.length - 1]!.resolve();
+      await gates[index]!.promise;
+      return new Response("media");
+    }) as unknown as typeof fetch;
+    const media = [0, 1, 2, 3].map(index => ({ type: "photo" as const, url: `https://pbs.twimg.com/${index}.jpg` }));
+    const video = { type: "video" as const, url: "https://pbs.twimg.com/4.jpg", videoUrl: "https://video.twimg.com/4.mp4" };
+    pending = downloadMedia([...media, video], directory);
+    await started[2]!.promise;
+    expect(calls).toEqual([4, 0, 1]);
+    gates[0]!.resolve();
+    await started[3]!.promise;
+    expect(calls).toEqual([4, 0, 1, 2]);
+    gates[1]!.resolve();
+    await started[4]!.promise;
+    expect(calls).toEqual([4, 0, 1, 2, 3]);
+    for (const gate of gates) gate.resolve();
+    expect((await pending).map(item => item.originalUrl)).toEqual([...media, video].map(item => item.url));
+  } finally {
+    for (const gate of gates) gate.resolve();
+    await pending;
+    globalThis.fetch = originalFetch;
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("all link jobs share two slots while all media jobs independently share three", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "birdmarks-separate-budgets-"));
+  const originalFetch = globalThis.fetch;
+  const ready = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let activeMedia = 0, activeLinks = 0, peakMedia = 0, peakLinks = 0;
+  let pending: Promise<unknown> | undefined;
+  try {
+    await mkdir(join(directory, "assets"));
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input), media = new URL(url).hostname.endsWith('twimg.com');
+      if (media) peakMedia = Math.max(peakMedia, ++activeMedia);
+      else peakLinks = Math.max(peakLinks, ++activeLinks);
+      if (activeMedia === 3 && activeLinks === 2) ready.resolve();
+      await release.promise;
+      if (media) activeMedia--; else activeLinks--;
+      const response = new Response("content");
+      Object.defineProperty(response, "url", { value: url });
+      return response;
+    }) as unknown as typeof fetch;
+    const items = [1, 2, 3, 4, 5].map(index => ({ type: "photo" as const, url: `https://pbs.twimg.com/${index}.jpg` }));
+    pending = Promise.all([
+      processTweet({ id: "1", text: "https://t.co/a https://t.co/b https://t.co/c", author: { username: "test", name: "Test" } }, directory),
+      processTweet({ id: "2", text: "https://t.co/d https://t.co/e", author: { username: "test", name: "Test" } }, directory),
+      downloadMedia(items.slice(0, 3), directory), downloadMedia(items.slice(3), directory),
+    ]);
+    await ready.promise;
+    expect(activeMedia).toBe(3);
+    expect(activeLinks).toBe(2);
+    release.resolve();
+    await pending;
+    expect(peakMedia).toBe(3);
+    expect(peakLinks).toBe(2);
+  } finally {
+    release.resolve();
+    await pending;
+    globalThis.fetch = originalFetch;
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("queued videos never occupy all media slots and images keep progressing", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "birdmarks-video-budget-"));
+  const originalFetch = globalThis.fetch;
+  const ready = Promise.withResolvers<void>();
+  const imagesReleased = Promise.withResolvers<void>();
+  const videosReleased = Promise.withResolvers<void>();
+  const secondImage = Promise.withResolvers<void>();
+  let activeVideos = 0, activeImages = 0, peakVideos = 0, peakMedia = 0, videoCalls = 0, imageCalls = 0;
+  let pending: Promise<unknown> | undefined;
+  try {
+    await mkdir(join(directory, "assets"));
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const video = new URL(String(input)).hostname === "video.twimg.com";
+      if (video) { videoCalls++; peakVideos = Math.max(peakVideos, ++activeVideos); }
+      else { imageCalls++; activeImages++; if (imageCalls === 2) secondImage.resolve(); }
+      peakMedia = Math.max(peakMedia, activeVideos + activeImages);
+      if (activeVideos === 2 && activeImages === 1) ready.resolve();
+      await (video ? videosReleased.promise : imagesReleased.promise);
+      if (video) activeVideos--; else activeImages--;
+      return new Response("media");
+    }) as unknown as typeof fetch;
+    const videos = [1, 2, 3, 4, 5].map(index => ({ type: "video" as const,
+      url: `https://pbs.twimg.com/video-${index}.jpg`, videoUrl: `https://video.twimg.com/video-${index}.mp4` }));
+    const images = [1, 2].map(index => ({ type: "photo" as const, url: `https://pbs.twimg.com/photo-${index}.jpg` }));
+    pending = Promise.all([downloadMedia(videos.slice(0, 3), directory), downloadMedia(videos.slice(3), directory), downloadMedia(images, directory)]);
+    await ready.promise;
+    expect(activeVideos).toBe(2);
+    expect(activeImages).toBe(1);
+    imagesReleased.resolve();
+    await secondImage.promise;
+    expect(videoCalls).toBe(2);
+    videosReleased.resolve();
+    await pending;
+    expect(peakVideos).toBe(2);
+    expect(peakMedia).toBe(3);
+    expect(videoCalls).toBe(5);
+  } finally {
+    imagesReleased.resolve(); videosReleased.resolve();
+    await pending;
+    globalThis.fetch = originalFetch;
+    await rm(directory, { recursive: true, force: true });
+  }
+});
