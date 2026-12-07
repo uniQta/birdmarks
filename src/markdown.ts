@@ -1,5 +1,5 @@
 import { join } from "path";
-import { mkdir, writeFile, rename, unlink, stat } from "fs/promises";
+import { mkdir, writeFile, stat } from "fs/promises";
 import type { TweetData } from "@steipete/bird";
 import type { ProcessedTweet, ProcessedBookmark, LocalMedia, BookmarkFrontmatter, LinkMetadata } from "./types";
 import { processTextLinks, processTextLinksWithMeta, stripLeadingMentions } from "./links";
@@ -8,6 +8,7 @@ import { bookmarkFilename, getDateFolder } from "./state";
 import { detectLinkType, extractLinkMetadata } from "./metadata";
 import { getMetadataWithCache } from "./metadata-cache";
 import { hasArticleBody } from "./article-content";
+import { atomicReplace } from "./atomic";
 import { knowledgeOf } from "./tweet-knowledge";
 
 const ARTICLES_DIR = "articles";
@@ -90,13 +91,7 @@ export async function atomicWriteMarkdown(filename: string, content: string): Pr
     parseFrontmatter(await file.text());
     mode = (await stat(filename)).mode;
   }
-  const temporary = filename + "." + crypto.randomUUID() + ".tmp";
-  try {
-    await writeFile(temporary, content, { flag: "wx", mode: mode ?? 0o600 });
-    await rename(temporary, filename);
-  } finally {
-    await unlink(temporary).catch(error => { if (error.code !== "ENOENT") throw error; });
-  }
+  await atomicReplace(filename, temporary => writeFile(temporary, content, { flag: "wx", mode: mode ?? 0o600 }));
 }
 
 // Generate YAML frontmatter for a bookmark

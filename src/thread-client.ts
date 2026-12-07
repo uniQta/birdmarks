@@ -19,12 +19,31 @@ interface Capture {
   tweets?: TweetData[];
 }
 
+type Instructions = Parameters<typeof parseTweetsFromInstructions>[0];
+interface Memo {
+  bytes: ArrayBuffer;
+  status: number;
+  headers: Headers;
+  cacheable: boolean;
+  // Parsed once per response so cache hits and captures need not re-decode JSON.
+  instructions?: Instructions;
+  parsed?: Map<boolean, TweetData[]>;
+}
+
+// TweetDetail can arrive via GET (variables query) or bird's POST fallback (body).
+function focalTweetId(address: URL, init: RequestInit): string | undefined {
+  try {
+    const variables = address.searchParams.get("variables");
+    return (variables ? JSON.parse(variables) : JSON.parse(String(init.body)).variables)?.focalTweetId;
+  } catch { return undefined; }
+}
+
 export class ThreadAwareTwitterClient extends TwitterClient {
   private readonly captures = new Map<string, Set<Capture>>();
   private readonly returned = new Map<string, TweetData>();
   private readonly rawTweets = new Map<string, TweetData["_raw"]>();
   private readonly detailedConversations = new Set<string>();
-  private readonly responses = new Map<string, Promise<{bytes: ArrayBuffer; status: number; headers: Headers; cacheable: boolean}>>();
+  private readonly responses = new Map<string, Promise<Memo>>();
 
   resetReuse(): void {
     this.returned.clear(); this.rawTweets.clear();
@@ -113,38 +132,35 @@ export class ThreadAwareTwitterClient extends TwitterClient {
   protected override async fetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
     const address = new URL(url);
     const operation = address.pathname.split("/").at(-1);
+    if (!["TweetDetail", "UserArticlesTweets", "Bookmarks", "BookmarkFolderTimeline"].includes(operation ?? "")) {
+      return super.fetchWithTimeout(url, init);
+    }
     const reusable = operation === "TweetDetail" || operation === "UserArticlesTweets";
     const key = `${init.method ?? "GET"} ${url} ${typeof init.body === "string" ? init.body : ""}`;
-    const request = async () => {
+    const request = async (): Promise<Memo> => {
       const response = await super.fetchWithTimeout(url, init);
-      const bytes = await response.arrayBuffer();
-      let cacheable = false;
-      if (response.ok) {
-        try {
-          const json = JSON.parse(new TextDecoder().decode(bytes));
-          const instructions = json.data?.threaded_conversation_with_injections_v2?.instructions
-            ?? json.data?.bookmark_timeline_v2?.timeline?.instructions
-            ?? json.data?.bookmark_collection_timeline?.timeline?.instructions;
-          if (instructions) {
-            const tweets = parseTweetsFromInstructions(instructions, {quoteDepth: this.quoteDepth, includeRaw: true, includeBookmarkedAt: true});
-            this.rememberTweets(tweets);
-            if (operation === "TweetDetail") for (const tweet of tweets) if (tweet.conversationId) this.detailedConversations.add(tweet.conversationId);
-            if (this.detailedConversations.size > 1000) this.detailedConversations.delete(this.detailedConversations.values().next().value!);
-            cacheable = tweets.length > 0;
-            if (operation === "TweetDetail") {
-              const variables = address.searchParams.get("variables");
-              const id = (variables ? JSON.parse(variables) : JSON.parse(String(init.body)).variables)?.focalTweetId;
-              cacheable = tweets.some(tweet => tweet.id === id);
-            }
-          }
-          const focal = mapTweetResult(unwrapTweetResult(json.data?.tweetResult?.result), {quoteDepth: this.quoteDepth, includeRaw: true});
-          if (focal) { this.rememberTweets([focal]); cacheable = true; }
-          if (operation === "UserArticlesTweets") cacheable = !!json.data && !json.errors?.length;
-        } catch { /* Leave parsing errors to bird, without caching the failure. */ }
-      }
-      return {bytes, status: response.status, headers: response.headers, cacheable};
+      const memo: Memo = {bytes: await response.arrayBuffer(), status: response.status, headers: response.headers, cacheable: false};
+      if (!response.ok) return memo;
+      try {
+        const json = JSON.parse(new TextDecoder().decode(memo.bytes));
+        const instructions = json.data?.threaded_conversation_with_injections_v2?.instructions
+          ?? json.data?.bookmark_timeline_v2?.timeline?.instructions
+          ?? json.data?.bookmark_collection_timeline?.timeline?.instructions;
+        if (instructions) {
+          memo.instructions = instructions;
+          const tweets = parseTweetsFromInstructions(instructions, {quoteDepth: this.quoteDepth, includeRaw: true, includeBookmarkedAt: true});
+          this.rememberTweets(tweets);
+          if (operation === "TweetDetail") for (const tweet of tweets) if (tweet.conversationId) this.detailedConversations.add(tweet.conversationId);
+          if (this.detailedConversations.size > 1000) this.detailedConversations.delete(this.detailedConversations.values().next().value!);
+          memo.cacheable = tweets.length > 0;
+          if (operation === "TweetDetail") memo.cacheable = tweets.some(tweet => tweet.id === focalTweetId(address, init));
+        }
+        const focal = mapTweetResult(unwrapTweetResult(json.data?.tweetResult?.result), {quoteDepth: this.quoteDepth, includeRaw: true});
+        if (focal) { this.rememberTweets([focal]); memo.cacheable = true; }
+        if (operation === "UserArticlesTweets") memo.cacheable = !!json.data && !json.errors?.length;
+      } catch { /* Leave parsing errors to bird, without caching the failure. */ }
+      return memo;
     };
-    if (!["TweetDetail", "UserArticlesTweets", "Bookmarks", "BookmarkFolderTimeline"].includes(operation ?? "")) return super.fetchWithTimeout(url, init);
     let pending = reusable ? this.responses.get(key) : undefined;
     if (!pending) {
       pending = request();
@@ -153,35 +169,25 @@ export class ThreadAwareTwitterClient extends TwitterClient {
         if (this.responses.size > 64) this.responses.delete(this.responses.keys().next().value!);
       }
     }
-    let memo;
+    let memo: Memo;
     try { memo = await pending; }
     catch (error) { if (this.responses.get(key) === pending) this.responses.delete(key); throw error; }
     if (!memo.cacheable && this.responses.get(key) === pending) this.responses.delete(key);
-    const response = new Response([204, 205, 304].includes(memo.status) ? null : memo.bytes.slice(0), {status: memo.status, headers: memo.headers});
-    if (!response.ok || !address.pathname.endsWith("/TweetDetail")) return response;
+    // A Response body does not detach the backing ArrayBuffer, so cached bytes can
+    // be shared by every reconstruction without copying them.
+    const response = new Response([204, 205, 304].includes(memo.status) ? null : memo.bytes, {status: memo.status, headers: memo.headers});
+    if (!response.ok || operation !== "TweetDetail") return response;
 
-    // TweetDetail can use GET or bird's POST fallback. Never retain headers or
-    // credentials, and do not consume the body that bird itself still needs.
-    let tweetId: string | undefined;
-    try {
-      const variables = address.searchParams.get("variables");
-      tweetId = (variables ? JSON.parse(variables) : JSON.parse(String(init.body)).variables)?.focalTweetId;
-    } catch { return response; }
+    const tweetId = focalTweetId(address, init);
     const captures = tweetId ? this.captures.get(tweetId) : undefined;
-    if (!captures?.size) return response;
-    try {
-      const json = await response.clone().json() as {
-        data?: { threaded_conversation_with_injections_v2?: { instructions?: Parameters<typeof parseTweetsFromInstructions>[0] } };
-      };
-      const instructions = json.data?.threaded_conversation_with_injections_v2?.instructions;
-      if (Array.isArray(instructions)) {
-        for (const capture of captures) {
-          const tweets = parseTweetsFromInstructions(instructions, { quoteDepth: this.quoteDepth, includeRaw: capture.includeRaw });
-          if (tweets.length) capture.tweets = tweets;
-        }
+    if (!captures?.size || !memo.instructions) return response;
+    for (const capture of captures) {
+      let tweets = memo.parsed?.get(capture.includeRaw);
+      if (!tweets) {
+        tweets = parseTweetsFromInstructions(memo.instructions, { quoteDepth: this.quoteDepth, includeRaw: capture.includeRaw });
+        (memo.parsed ??= new Map()).set(capture.includeRaw, tweets);
       }
-    } catch {
-      // If capturing fails, the normal getThread path remains available.
+      if (tweets.length) capture.tweets = tweets;
     }
     return response;
   }
