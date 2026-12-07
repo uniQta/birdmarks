@@ -1,3 +1,4 @@
+import { parseFrontmatter } from "./markdown";
 import { test, expect, describe, beforeEach, afterEach, mock } from "bun:test";
 import { mkdtemp, mkdir, readdir, rm } from "fs/promises";
 import { join } from "path";
@@ -46,7 +47,7 @@ describe("Article filename identity", () => {
     const written = await writeArticleFromTweet(article("101", "New title"), directory, "Second");
     expect(written).toBeNull();
     expect(await readdir(join(directory, "articles"))).toEqual(["article-101.md"]);
-    expect(await Bun.file(join(directory, "articles", "article-101.md")).text()).toContain('folder: "First"');
+    expect(parseFrontmatter(await Bun.file(join(directory, "articles", "article-101.md")).text()).frontmatter?.folder).toBe("First");
     const processed = await processTweet(article("101", "New title"), directory);
     const path = await writeBookmarkMarkdown({ originalTweet: processed, threadTweets: [], replies: [] }, directory);
     expect(await Bun.file(join(directory, path)).text()).toContain("articles/article-101.md");

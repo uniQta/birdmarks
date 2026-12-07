@@ -1,4 +1,6 @@
 import type { TwitterClient, TweetData } from "@steipete/bird";
+import { takeThreadSnapshot } from "./thread-client";
+import type { KnowledgeClient } from "./tweet-knowledge";
 
 export interface ThreadResult {
   threadTweets: TweetData[]; // Author's continuation chain (not including original)
@@ -24,12 +26,46 @@ export async function expandThread(
   const potentialReplies: TweetData[] = [];
   const authorUsername = originalTweet.author.username.toLowerCase();
 
+  const available = new Map<string, TweetData>([[originalTweet.id, originalTweet]]);
+  const visited = new Set([originalTweet.id]);
+  const fetched = new Set<string>();
+  let collectedReplies = false;
+  const remember = (tweets: TweetData[]) => {
+    for (const tweet of tweets) available.set(tweet.id, tweet);
+    // Preserve the existing scope of --replies: the first conversation response.
+    if (!collectedReplies) {
+      if (includeReplies) potentialReplies.push(...tweets);
+      collectedReplies = true;
+    }
+  };
+  const snapshot = takeThreadSnapshot(originalTweet) ?? (client as TwitterClient & KnowledgeClient).knownConversation?.(originalTweet);
+  if (snapshot?.length) remember(snapshot);
+
   let currentTweetId = originalTweet.id;
-  let isFirstCall = true; // Only collect replies on first getThread call
 
   // Keep fetching while author continues the thread
   while (true) {
     try {
+      // A single response can already contain the whole author chain. Follow
+      // those edges before deciding whether another request is necessary.
+      let authorReply: TweetData | undefined;
+      for (const tweet of available.values()) {
+        if (tweet.author.username.toLowerCase() === authorUsername && tweet.inReplyToStatusId === currentTweetId) {
+          authorReply = tweet;
+        }
+      }
+      if (authorReply) {
+        if (visited.has(authorReply.id)) break;
+        visited.add(authorReply.id);
+        threadTweets.push(authorReply);
+        currentTweetId = authorReply.id;
+        continue;
+      }
+
+      // Missing counts are not zero. Prefer an already returned continuation
+      // even when the count disagrees with it; counts are only a fallback hint.
+      if (available.get(currentTweetId)?.replyCount === 0 || fetched.has(currentTweetId)) break;
+      fetched.add(currentTweetId);
       const result = await client.getThread(currentTweetId);
 
       if (!result.success) {
@@ -47,37 +83,8 @@ export async function expandThread(
         break;
       }
 
-      // Find author's reply to current tweet
-      let authorReply: TweetData | undefined;
-
-      for (const tweet of result.tweets) {
-        // Skip the original tweet itself (might be included in response)
-        if (tweet.id === currentTweetId) continue;
-
-        const isByAuthor = tweet.author.username.toLowerCase() === authorUsername;
-
-        // Check if this is the author's direct reply to continue the thread
-        const isThreadContinuation =
-          isByAuthor && tweet.inReplyToStatusId === currentTweetId;
-
-        if (isThreadContinuation) {
-          authorReply = tweet;
-        } else if (isFirstCall && !potentialReplies.some((r) => r.id === tweet.id)) {
-          // On first call only, collect all other tweets as potential replies
-          potentialReplies.push(tweet);
-        }
-      }
-
-      // After first call, stop collecting replies
-      isFirstCall = false;
-
-      if (authorReply) {
-        threadTweets.push(authorReply);
-        currentTweetId = authorReply.id;
-      } else {
-        // No more author replies, thread chain ends
-        break;
-      }
+      (client as TwitterClient & KnowledgeClient).rememberTweets?.(result.tweets);
+      remember(result.tweets);
     } catch (error) {
       // Re-throw rate limit errors to trigger save & exit
       if (isRateLimitError(error)) throw error;

@@ -1,5 +1,6 @@
 import type { TwitterClient, TweetData } from "@steipete/bird";
 import type { ExporterConfig, ProcessedBookmark, ProcessedTweet } from "./types";
+import { ExportOutputError } from "./export-output";
 import {
   loadState,
   saveState,
@@ -12,6 +13,10 @@ import {
   bookmarkHasFrontmatter,
 } from "./state";
 import { expandThread } from "./thread";
+import { ArticleFetchContext } from "./article-fetch";
+import { hasArticleBody } from "./article-content";
+import { quoteChainAvailable, type KnowledgeClient } from "./tweet-knowledge";
+import { resetLinkSession } from "./links";
 import { processTweet, writeBookmarkMarkdown, writeArticleFromTweet, generateRepliesSection } from "./markdown";
 import { ensureAssetsDir } from "./media";
 import { BirdmarksTwitterClient } from "./folders-client";
@@ -24,6 +29,11 @@ import {
 } from "./folders";
 
 const PAGE_DELAY_MS = 2000; // 2 seconds between pages
+
+function beginExport(client: TwitterClient, outputDir: string): void {
+  (client as TwitterClient & KnowledgeClient).resetReuse?.();
+  resetLinkSession(outputDir);
+}
 
 interface ExportResult {
   exported: number;
@@ -85,7 +95,9 @@ function collectArticleLinksFromTweet(
     (id) => !quotedArticleIds.includes(id)
   );
 
-  if (ownArticleIds.length > 0) {
+  // Some responses map metadata-only articles to just their title, hiding the
+  // t.co/article URL in legacy text. Do not depend on link detection to fill it.
+  if (ownArticleIds.length > 0 || (tweet.article && !hasArticleBody(tweet))) {
     result.push({
       tweetId: tweet.id,
       articleIds: ownArticleIds,
@@ -102,6 +114,7 @@ function collectArticleLinksFromTweet(
 function collectLinkedIds(bookmark: ProcessedBookmark): {
   statusIds: string[];
   tweetsWithArticleLinks: { tweetId: string; articleIds: string[] }[];
+  articleContext: ArticleFetchContext;
 } {
   const allTweets: ProcessedTweet[] = [
     bookmark.originalTweet,
@@ -122,6 +135,7 @@ function collectLinkedIds(bookmark: ProcessedBookmark): {
   return {
     statusIds: [...new Set(statusIds)],
     tweetsWithArticleLinks,
+    articleContext: new ArticleFetchContext(allTweets),
   };
 }
 
@@ -130,16 +144,17 @@ async function fetchLinkedArticles(
   client: TwitterClient,
   statusIds: string[],
   config: ExporterConfig,
-  parentFolder?: string
+  parentFolder?: string,
+  context = new ArticleFetchContext([])
 ): Promise<void> {
   // Fetch status URLs (tweets that might have articles)
   for (const statusId of statusIds) {
     try {
       const result = await withRateLimitCheck(
-        () => client.getTweet(statusId),
+        () => context.resolve(client, statusId, config.outputDir, false),
         `fetching linked tweet ${statusId}`
       );
-      if (result.success && result.tweet && result.tweet.article) {
+      if (result?.success && result.tweet && hasArticleBody(result.tweet)) {
         const written = await writeArticleFromTweet(result.tweet, config.outputDir, parentFolder);
         if (written) {
           console.log(`    Found linked article: ${result.tweet.article.title}`);
@@ -161,28 +176,33 @@ async function fetchLinkedArticles(
   }
 }
 
-// For tweets containing article links (x.com/i/article/...), re-fetch the tweet
-// to get the article content. The article ID != tweet ID, but getTweet on the
-// tweet containing the link will return the article content.
+// Article IDs differ from source tweet IDs. Reuse a saved file or returned
+// body first; otherwise getTweet on the source supplies the missing article.
 async function fetchArticlesFromTweetsWithArticleLinks(
   client: TwitterClient,
   tweetsWithArticleLinks: { tweetId: string; articleIds: string[] }[],
   config: ExporterConfig,
-  parentFolder?: string
+  parentFolder?: string,
+  context = new ArticleFetchContext([])
 ): Promise<void> {
   for (const { tweetId, articleIds } of tweetsWithArticleLinks) {
     try {
       const result = await withRateLimitCheck(
-        () => client.getTweet(tweetId),
+        () => context.resolve(client, tweetId, config.outputDir, true),
         `fetching article tweet ${tweetId}`
       );
-      if (result.success && result.tweet && result.tweet.article) {
+      if (!result) continue; // Already saved, or satisfied by known data.
+      if (result.success && result.tweet && hasArticleBody(result.tweet)) {
         const written = await writeArticleFromTweet(result.tweet, config.outputDir, parentFolder);
         if (written) {
           console.log(`    Found article from tweet ${tweetId}: ${result.tweet.article.title}`);
         }
       } else {
         // Tweet fetched but no article - log for manual retrieval
+        if (!articleIds.length) {
+          console.warn(`    No article body returned for tweet ${tweetId}`);
+          await appendError(config.outputDir, {tweetId, error: "Article metadata present but no article body returned", timestamp: new Date().toISOString(), context: "Fetching missing article body"});
+        }
         for (const articleId of articleIds) {
           console.warn(`    Article link in tweet ${tweetId} but no article content returned: x.com/i/article/${articleId}`);
           await appendError(config.outputDir, {
@@ -225,6 +245,14 @@ async function expandQuotedTweets(
     return tweet;
   }
 
+  // The mapped response often already contains all requested quote levels.
+  if (quoteChainAvailable(tweet, remainingDepth)) return tweet;
+
+  const knownQuote = (client as TwitterClient & KnowledgeClient).knownTweet?.(tweet.quotedTweet.id);
+  if (knownQuote && quoteChainAvailable(knownQuote, remainingDepth - 1)) {
+    return {...tweet, quotedTweet: knownQuote};
+  }
+
   // We have a quoted tweet and want to go deeper
   // Fetch the quoted tweet to get its full data (including its own quotedTweet)
   try {
@@ -258,8 +286,10 @@ async function expandQuotedTweets(
 async function processBookmark(
   client: TwitterClient,
   tweet: TweetData,
-  config: ExporterConfig
+  config: ExporterConfig,
+  options?: {skipMedia?: boolean}
 ): Promise<ProcessedBookmark> {
+  (client as TwitterClient & KnowledgeClient).rememberTweets?.([tweet]);
   // Expand thread
   const { threadTweets, replies } = await withRateLimitCheck(
     () => expandThread(client, tweet, config.includeReplies),
@@ -273,15 +303,15 @@ async function processBookmark(
   );
 
   // Process all tweets (original, thread, replies)
-  const processedOriginal = await processTweet(expandedOriginal, config.outputDir);
+  const processedOriginal = await processTweet(expandedOriginal, config.outputDir, options);
 
   const processedThread = await Promise.all(
-    expandedThreadTweets.map((t) => processTweet(t, config.outputDir))
+    expandedThreadTweets.map((t) => processTweet(t, config.outputDir, options))
   );
 
   // Replies don't get quote depth expansion
   const processedReplies = await Promise.all(
-    replies.map((t) => processTweet(t, config.outputDir))
+    replies.map((t) => processTweet(t, config.outputDir, options))
   );
 
   return {
@@ -297,6 +327,7 @@ export async function exportSingleTweet(
   tweetId: string,
   config: ExporterConfig
 ): Promise<{ success: boolean; error?: string; filename?: string }> {
+  beginExport(client, config.outputDir);
   // Ensure output directory exists
   await Bun.write(config.outputDir + "/.keep", "");
   await ensureAssetsDir(config.outputDir);
@@ -338,17 +369,18 @@ export async function exportSingleTweet(
     useDateFolders: config.useDateFolders,
     folder,
   });
-  console.log(`Exported: ${filename}${folder ? ` [folder: ${folder}]` : ""}`);
+  if (config.emitExport) await config.emitExport(filename, tweet);
+  else console.log(`Exported: ${filename}${folder ? ` [folder: ${folder}]` : ""}`);
 
   // Fetch any linked articles
-  const { statusIds, tweetsWithArticleLinks } = collectLinkedIds(processed);
+  const { statusIds, tweetsWithArticleLinks, articleContext } = collectLinkedIds(processed);
   if (statusIds.length > 0) {
-    console.log(`Fetching ${statusIds.length} linked tweets for potential articles...`);
-    await fetchLinkedArticles(client, statusIds, config, folder);
+    console.log(`Checking ${statusIds.length} linked tweets for potential articles...`);
+    await fetchLinkedArticles(client, statusIds, config, folder, articleContext);
   }
   if (tweetsWithArticleLinks.length > 0) {
-    console.log(`Fetching ${tweetsWithArticleLinks.length} tweets with article links...`);
-    await fetchArticlesFromTweetsWithArticleLinks(client, tweetsWithArticleLinks, config, folder);
+    console.log(`Checking ${tweetsWithArticleLinks.length} tweets with article links...`);
+    await fetchArticlesFromTweetsWithArticleLinks(client, tweetsWithArticleLinks, config, folder, articleContext);
   }
 
   return { success: true, filename };
@@ -358,6 +390,7 @@ export async function exportBookmarks(
   client: BirdmarksTwitterClient,
   config: ExporterConfig
 ): Promise<ExportResult> {
+  beginExport(client, config.outputDir);
   const result: ExportResult = {
     exported: 0,
     skipped: 0,
@@ -523,19 +556,21 @@ export async function exportBookmarks(
                 useDateFolders: config.useDateFolders,
                 folder,
               });
-              console.log(`  Exported (new): ${filename}${folder && folder !== UNLABELED ? ` [folder: ${folder}]` : ""}`);
+              if (config.emitExport) await config.emitExport(filename, tweet);
+              else console.log(`  Exported (new): ${filename}${folder && folder !== UNLABELED ? ` [folder: ${folder}]` : ""}`);
               result.exported++;
               if (folder && folder !== UNLABELED) result.foldersTagged = (result.foldersTagged ?? 0) + 1;
 
               // Fetch any linked articles
-              const { statusIds, tweetsWithArticleLinks } = collectLinkedIds(processed);
+              const { statusIds, tweetsWithArticleLinks, articleContext } = collectLinkedIds(processed);
               if (statusIds.length > 0) {
-                await fetchLinkedArticles(client, statusIds, config, folder);
+                await fetchLinkedArticles(client, statusIds, config, folder, articleContext);
               }
               if (tweetsWithArticleLinks.length > 0) {
-                await fetchArticlesFromTweetsWithArticleLinks(client, tweetsWithArticleLinks, config, folder);
+                await fetchArticlesFromTweetsWithArticleLinks(client, tweetsWithArticleLinks, config, folder, articleContext);
               }
             } catch (error: unknown) {
+              if (error instanceof ExportOutputError) throw error;
               if (error instanceof RateLimitError) {
                 // Save current page cursor for resume (to re-fetch this page)
                 state.newPhaseCursor = currentPageCursor;
@@ -791,15 +826,16 @@ export async function exportBookmarks(
           folder,
         });
 
-        console.log(`  Exported: ${filename}${folder && folder !== UNLABELED ? ` [folder: ${folder}]` : ""}`);
+        if (config.emitExport) await config.emitExport(filename, tweet);
+        else console.log(`  Exported: ${filename}${folder && folder !== UNLABELED ? ` [folder: ${folder}]` : ""}`);
 
         // Fetch any linked articles
-        const { statusIds, tweetsWithArticleLinks } = collectLinkedIds(processed);
+        const { statusIds, tweetsWithArticleLinks, articleContext } = collectLinkedIds(processed);
         if (statusIds.length > 0) {
-          await fetchLinkedArticles(client, statusIds, config, folder);
+          await fetchLinkedArticles(client, statusIds, config, folder, articleContext);
         }
         if (tweetsWithArticleLinks.length > 0) {
-          await fetchArticlesFromTweetsWithArticleLinks(client, tweetsWithArticleLinks, config, folder);
+          await fetchArticlesFromTweetsWithArticleLinks(client, tweetsWithArticleLinks, config, folder, articleContext);
         }
 
         result.exported++;
@@ -809,6 +845,7 @@ export async function exportBookmarks(
         state.currentPageBookmarks = bookmarksPage.slice(i + 1);
         await saveState(config.outputDir, state);
       } catch (error: unknown) {
+        if (error instanceof ExportOutputError) throw error;
         // Rate limit - save state (discard in-progress work) and exit immediately
         if (error instanceof RateLimitError) {
           state.currentPageBookmarks = bookmarksPage.slice(i); // Start from current tweet on resume
@@ -919,6 +956,7 @@ export async function exportBookmarksRebuild(
   client: BirdmarksTwitterClient,
   config: ExporterConfig
 ): Promise<ExportResult> {
+  beginExport(client, config.outputDir);
   const result: ExportResult = {
     exported: 0,
     skipped: 0,
@@ -1047,7 +1085,7 @@ export async function exportBookmarksRebuild(
                 const processed = await processBookmark(client, tweet, {
                   ...config,
                   includeReplies: false, // Don't fetch replies just for frontmatter
-                });
+                }, {skipMedia: true});
                 const folder = folderMap ? getFolderForTweet(folderMap, tweet.id) : undefined;
                 await writeBookmarkMarkdown(processed, config.outputDir, {
                   useDateFolders: config.useDateFolders,
@@ -1130,19 +1168,21 @@ export async function exportBookmarksRebuild(
             useDateFolders: config.useDateFolders,
             folder,
           });
-          console.log(`  Exported: ${filename}${folder && folder !== UNLABELED ? ` [folder: ${folder}]` : ""}`);
+          if (config.emitExport) await config.emitExport(filename, tweet);
+          else console.log(`  Exported: ${filename}${folder && folder !== UNLABELED ? ` [folder: ${folder}]` : ""}`);
           result.exported++;
           if (folder && folder !== UNLABELED) result.foldersTagged = (result.foldersTagged ?? 0) + 1;
 
           // Fetch any linked articles
-          const { statusIds, tweetsWithArticleLinks } = collectLinkedIds(processed);
+          const { statusIds, tweetsWithArticleLinks, articleContext } = collectLinkedIds(processed);
           if (statusIds.length > 0) {
-            await fetchLinkedArticles(client, statusIds, config, folder);
+            await fetchLinkedArticles(client, statusIds, config, folder, articleContext);
           }
           if (tweetsWithArticleLinks.length > 0) {
-            await fetchArticlesFromTweetsWithArticleLinks(client, tweetsWithArticleLinks, config, folder);
+            await fetchArticlesFromTweetsWithArticleLinks(client, tweetsWithArticleLinks, config, folder, articleContext);
           }
         } catch (error) {
+          if (error instanceof ExportOutputError) throw error;
           if (error instanceof RateLimitError) {
             // Save cursor for resume
             state.nextCursor = cursor;

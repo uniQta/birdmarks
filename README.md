@@ -249,6 +249,12 @@ bookmarks/
 
 ## Features
 
+Use `--json` to emit one JSON record after each bookmark Markdown file is
+written. Pass a JSON field selection such as
+`--json='{"id":true,"author":{"username":true,"avatarUrl":true}}'` to select
+fields from the exported post. The event type and file path are always
+included. Use `--json-output <file>` to append these records to a file.
+
 The `lang` and `bookmarked_at` frontmatter fields preserve bird's values for the
 original bookmarked post. `bookmarked_at` is a UTC timestamp derived by bird
 from the bookmark timeline's sortIndex, retaining seconds and milliseconds.

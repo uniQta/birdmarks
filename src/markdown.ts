@@ -1,5 +1,5 @@
 import { join } from "path";
-import { mkdir } from "fs/promises";
+import { mkdir, writeFile, rename, unlink, stat } from "fs/promises";
 import type { TweetData } from "@steipete/bird";
 import type { ProcessedTweet, ProcessedBookmark, LocalMedia, BookmarkFrontmatter, LinkMetadata } from "./types";
 import { processTextLinks, processTextLinksWithMeta, stripLeadingMentions } from "./links";
@@ -7,6 +7,8 @@ import { downloadMedia, ensureAssetsDir } from "./media";
 import { bookmarkFilename, getDateFolder } from "./state";
 import { detectLinkType, extractLinkMetadata } from "./metadata";
 import { getMetadataWithCache } from "./metadata-cache";
+import { hasArticleBody } from "./article-content";
+import { knowledgeOf } from "./tweet-knowledge";
 
 const ARTICLES_DIR = "articles";
 
@@ -22,192 +24,78 @@ export function extractHashtags(text: string): string[] {
   return [...new Set(matches.map((tag) => tag.slice(1)))]; // Remove # prefix, dedupe
 }
 
-// Parse existing YAML frontmatter from markdown content
-// Returns { frontmatter: parsed object or null, body: content after frontmatter }
-export function parseFrontmatter(content: string): {
-  frontmatter: Record<string, unknown> | null;
-  body: string;
-} {
-  if (!content.startsWith("---")) {
-    return { frontmatter: null, body: content };
-  }
-
-  // Find the closing ---
-  const endIndex = content.indexOf("\n---", 3);
-  if (endIndex === -1) {
-    return { frontmatter: null, body: content };
-  }
-
-  const frontmatterStr = content.slice(4, endIndex); // Skip opening ---\n
-  const body = content.slice(endIndex + 4).trimStart(); // Skip closing ---\n
-
-  // Parse YAML (simple key-value parsing, handles our format)
-  const frontmatter: Record<string, unknown> = {};
-  let currentKey: string | null = null;
-  let currentArray: string[] | null = null;
-
-  for (const line of frontmatterStr.split("\n")) {
-    // Array item
-    if (line.startsWith("  - ") && currentKey && currentArray) {
-      const value = line.slice(4).trim();
-      // Handle link objects (multi-line)
-      if (value.startsWith("url:")) {
-        // Start of a link object - for now just skip complex nested objects
-        // We'll preserve them as-is by not overwriting
-        continue;
-      }
-      currentArray.push(value);
-      continue;
-    }
-
-    // New key
-    const match = line.match(/^(\w+):\s*(.*)$/);
-    if (match) {
-      // Save previous array if any
-      if (currentKey && currentArray) {
-        frontmatter[currentKey] = currentArray;
-      }
-
-      currentKey = match[1] ?? null;
-      const value = match[2]?.trim() ?? "";
-
-      if (value === "") {
-        // Likely an array follows
-        currentArray = [];
-      } else {
-        currentArray = null;
-        // Parse the value
-        frontmatter[currentKey!] = parseYamlValue(value);
-      }
+export function validateFrontmatter(value: unknown, requirePost = false): asserts value is Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("frontmatter must be a mapping");
+  const obj = value as Record<string, unknown>;
+  for (const key of ["id", "quoted_tweet"]) {
+    if ((requirePost && key === "id") || key in obj) {
+      if (typeof obj[key] !== "string" || !/^\d+$/.test(obj[key] as string)) throw new Error(`Invalid frontmatter ${key}`);
     }
   }
-
-  // Save final array if any
-  if (currentKey && currentArray) {
-    frontmatter[currentKey] = currentArray;
+  for (const key of ["author", "author_name", "date", "lang", "bookmarked_at", "url", "folder"]) {
+    if (key in obj && typeof obj[key] !== "string") throw new Error(`Invalid frontmatter ${key}`);
   }
-
-  return { frontmatter, body };
+  if (requirePost && (typeof obj.author !== "string" || !obj.author || typeof obj.url !== "string" || !/^https?:\/\//.test(obj.url))) throw new Error("Post author and URL are required");
+  if ("date" in obj && (typeof obj.date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(obj.date) || !Number.isFinite(Date.parse(obj.date)) || new Date(obj.date).toISOString().slice(0, 10) !== obj.date)) throw new Error("Invalid frontmatter date");
+  if ("bookmarked_at" in obj && (typeof obj.bookmarked_at !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(obj.bookmarked_at) || !Number.isFinite(Date.parse(obj.bookmarked_at)) || new Date(obj.bookmarked_at).toISOString() !== obj.bookmarked_at)) throw new Error("Invalid frontmatter bookmarked_at");
+  for (const key of ["thread_length", "reply_count", "media_count"]) {
+    if (key in obj && (!Number.isSafeInteger(obj[key]) || (obj[key] as number) < 0)) throw new Error(`Invalid frontmatter ${key}`);
+  }
+  if ("hashtags" in obj && (!Array.isArray(obj.hashtags) || !obj.hashtags.every(v => typeof v === "string"))) throw new Error("Invalid frontmatter hashtags");
+  if ("links" in obj && (!Array.isArray(obj.links) || !obj.links.every(v => v && typeof v === "object" && !Array.isArray(v) && typeof v.url === "string"))) throw new Error("Invalid frontmatter links");
 }
 
-// Parse a simple YAML value (string, number, boolean)
-function parseYamlValue(value: string): string | number | boolean {
-  // Quoted string
-  if ((value.startsWith('"') && value.endsWith('"')) ||
-      (value.startsWith("'") && value.endsWith("'"))) {
-    return value.slice(1, -1);
-  }
-  // Number
-  if (/^\d+$/.test(value)) {
-    return parseInt(value, 10);
-  }
-  // Boolean
-  if (value === "true") return true;
-  if (value === "false") return false;
-  // Plain string
-  return value;
+export function parseFrontmatter(content: string): { frontmatter: Record<string, unknown> | null; body: string } {
+  if (!/^---(?:\r?\n|$)/.test(content)) return { frontmatter: null, body: content };
+  const opening = content.match(/^---\r?\n/);
+  if (!opening) throw new Error("Unterminated frontmatter");
+  const rest = content.slice(opening[0].length);
+  const closing = /^---[ \t]*(?:\r?\n|$)/m.exec(rest);
+  if (!closing) throw new Error("Unterminated frontmatter");
+  const yaml = rest.slice(0, closing.index);
+  const parsed = Bun.YAML.parse(yaml);
+  const frontmatter = parsed == null && !yaml.trim() ? {} : parsed;
+  validateFrontmatter(frontmatter);
+  return { frontmatter, body: rest.slice(closing.index + closing[0].length) };
 }
 
-// Merge new frontmatter into existing, preserving existing values
-export function mergeFrontmatter(
-  existing: Record<string, unknown>,
-  generated: string
-): string {
-  // Parse the generated frontmatter
-  const { frontmatter: newFm } = parseFrontmatter(generated + "\n# dummy body");
-  if (!newFm) return generated;
+export function generateFrontmatterFromObject(obj: Record<string, unknown>): string {
+  validateFrontmatter(obj);
+  // Bun 1.3.14 emits © as \P, which YAML 1.2 readers interpret as U+2029.
+  // Correct only active escapes, preserving literal backslashes such as "\\P".
+  const yaml = Bun.YAML.stringify(obj, null, 2).replace(/"(?:\\.|[^"\\])*"/g, quoted =>
+    quoted.replace(/\\+P/g, escape =>
+      (escape.length - 1) % 2 ? escape.slice(0, -2) + "\\u00a9" : escape));
+  return "---\n" + yaml + "\n---\n";
+}
 
-  // Merge: existing values take precedence, but add new keys
-  const merged: Record<string, unknown> = { ...newFm };
+export function mergeFrontmatter(existing: Record<string, unknown>, generated: string): string {
+  validateFrontmatter(existing);
+  const { frontmatter } = parseFrontmatter(generated);
+  if (!frontmatter) throw new Error("Generated frontmatter is missing");
+  const merged = { ...frontmatter };
   for (const [key, value] of Object.entries(existing)) {
-    if (value !== undefined && value !== null) {
-      merged[key] = value;
-    }
+    // Preserve explicit nulls in custom fields; known metadata is validated above.
+    if (value !== undefined) Object.defineProperty(merged, key, { value, enumerable: true, configurable: true, writable: true });
   }
-
-  // Regenerate YAML from merged object
   return generateFrontmatterFromObject(merged);
 }
 
-// Generate frontmatter string from an object
-function generateFrontmatterFromObject(obj: Record<string, unknown>): string {
-  const lines: string[] = ["---"];
-
-  // Maintain a specific order for readability
-  const orderedKeys = [
-    "id", "author", "author_name", "date", "lang", "bookmarked_at", "url", "folder",
-    "thread_length", "reply_count", "media_count", "quoted_tweet",
-    "hashtags", "links"
-  ];
-
-  const writtenKeys = new Set<string>();
-
-  // Write ordered keys first
-  for (const key of orderedKeys) {
-    if (key in obj) {
-      writeYamlKey(lines, key, obj[key]);
-      writtenKeys.add(key);
-    }
+export async function atomicWriteMarkdown(filename: string, content: string): Promise<void> {
+  // Refuse to replace an existing malformed document, including ordinary re-exports.
+  parseFrontmatter(content);
+  const file = Bun.file(filename);
+  let mode: number | undefined;
+  if (await file.exists()) {
+    parseFrontmatter(await file.text());
+    mode = (await stat(filename)).mode;
   }
-
-  // Write any remaining keys (custom ones from existing frontmatter)
-  for (const [key, value] of Object.entries(obj)) {
-    if (!writtenKeys.has(key)) {
-      writeYamlKey(lines, key, value);
-    }
-  }
-
-  lines.push("---");
-  lines.push("");
-  return lines.join("\n");
-}
-
-// Write a single YAML key-value pair
-function writeYamlKey(lines: string[], key: string, value: unknown): void {
-  if (value === undefined || value === null) return;
-
-  if (Array.isArray(value)) {
-    if (value.length === 0) return;
-
-    // Check if it's an array of objects (links) or simple values
-    if (typeof value[0] === "object" && value[0] !== null) {
-      // Array of objects (links)
-      lines.push(`${key}:`);
-      for (const item of value as Record<string, unknown>[]) {
-        let first = true;
-        for (const [k, v] of Object.entries(item)) {
-          if (v === undefined || v === null) continue;
-          const prefix = first ? "  - " : "    ";
-          first = false;
-          if (Array.isArray(v)) {
-            lines.push(`${prefix}${k}: [${(v as string[]).map(s => `"${s}"`).join(", ")}]`);
-          } else if (typeof v === "string" && (v.includes('"') || v.includes("\n"))) {
-            lines.push(`${prefix}${k}: "${escapeYamlString(v)}"`);
-          } else if (typeof v === "string") {
-            lines.push(`${prefix}${k}: ${v}`);
-          } else {
-            lines.push(`${prefix}${k}: ${v}`);
-          }
-        }
-      }
-    } else {
-      // Array of simple values (hashtags)
-      lines.push(`${key}:`);
-      for (const item of value) {
-        lines.push(`  - ${item}`);
-      }
-    }
-  } else if (typeof value === "string") {
-    // Check if needs quoting. Folder names are user-supplied and can contain
-    // non-ASCII / spaces / punctuation, so always quote them.
-    if (key === "id" || key === "quoted_tweet" || key === "author_name" || key === "folder" ||
-        value.includes('"') || value.includes(":") || value.includes("\n")) {
-      lines.push(`${key}: "${escapeYamlString(String(value))}"`);
-    } else {
-      lines.push(`${key}: ${value}`);
-    }
-  } else if (typeof value === "number" || typeof value === "boolean") {
-    lines.push(`${key}: ${value}`);
+  const temporary = filename + "." + crypto.randomUUID() + ".tmp";
+  try {
+    await writeFile(temporary, content, { flag: "wx", mode: mode ?? 0o600 });
+    await rename(temporary, filename);
+  } finally {
+    await unlink(temporary).catch(error => { if (error.code !== "ENOENT") throw error; });
   }
 }
 
@@ -218,101 +106,25 @@ export function generateFrontmatter(
   folder?: string
 ): string {
   const tweet = bookmark.originalTweet;
-  const lines: string[] = ["---"];
-
-  // Basic tweet info
-  lines.push(`id: "${tweet.id}"`);
-  lines.push(`author: ${tweet.author.username}`);
-  lines.push(`author_name: "${escapeYamlString(tweet.author.name)}"`);
-
-  // Date in yyyy-mm-dd format
-  if (tweet.createdAt) {
-    const date = new Date(tweet.createdAt);
-    const dateStr = date.toISOString().split("T")[0] ?? "unknown-date";
-    lines.push(`date: ${dateStr}`);
-  }
-
-  // Preserve bird's values; ID-only reads need not have a bookmark timestamp.
-  if (tweet.lang) {
-    lines.push(`lang: "${escapeYamlString(tweet.lang)}"`);
-  }
-  if (tweet.bookmarkedAt) {
-    lines.push(`bookmarked_at: "${escapeYamlString(tweet.bookmarkedAt)}"`);
-  }
-
-  // URL to tweet
-  lines.push(`url: https://twitter.com/${tweet.author.username}/status/${tweet.id}`);
-
-  // X bookmark folder (only present when --with-folders or --backfill-folders is active)
-  if (folder !== undefined) {
-    lines.push(`folder: "${escapeYamlString(folder)}"`);
-  }
-
-  // Thread length (original + thread tweets)
+  const obj: Record<string, unknown> = {
+    id: tweet.id, author: tweet.author.username, author_name: tweet.author.name,
+    ...(tweet.createdAt ? { date: new Date(tweet.createdAt).toISOString().slice(0, 10) } : {}),
+    ...(tweet.lang ? { lang: tweet.lang } : {}),
+    ...(tweet.bookmarkedAt ? { bookmarked_at: tweet.bookmarkedAt } : {}),
+    url: `https://twitter.com/${tweet.author.username}/status/${tweet.id}`,
+    ...(folder !== undefined ? { folder } : {}),
+  };
   const threadLength = 1 + bookmark.threadTweets.length;
-  if (threadLength > 1) {
-    lines.push(`thread_length: ${threadLength}`);
-  }
-
-  // Reply count
-  if (bookmark.replies.length > 0) {
-    lines.push(`reply_count: ${bookmark.replies.length}`);
-  }
-
-  // Media count (all media across original + thread)
-  const mediaCount =
-    tweet.localMedia.length +
-    bookmark.threadTweets.reduce((sum, t) => sum + t.localMedia.length, 0);
-  if (mediaCount > 0) {
-    lines.push(`media_count: ${mediaCount}`);
-  }
-
-  // Quoted tweet ID (from original tweet only)
-  if (tweet.processedQuotedTweet) {
-    lines.push(`quoted_tweet: "${tweet.processedQuotedTweet.id}"`);
-  }
-
-  // Hashtags (from original tweet text only, before sanitization)
-  // We need to extract from the raw text, not processedText which has sanitized hashtags
+  if (threadLength > 1) obj.thread_length = threadLength;
+  if (bookmark.replies.length) obj.reply_count = bookmark.replies.length;
+  const mediaCount = tweet.localMedia.length + bookmark.threadTweets.reduce((sum, t) => sum + t.localMedia.length, 0);
+  if (mediaCount) obj.media_count = mediaCount;
+  if (tweet.processedQuotedTweet) obj.quoted_tweet = tweet.processedQuotedTweet.id;
   const hashtags = extractHashtags(tweet.text);
-  if (hashtags.length > 0) {
-    lines.push("hashtags:");
-    for (const tag of hashtags) {
-      lines.push(`  - ${tag}`);
-    }
-  }
-
-  // Links with metadata
-  if (linkMetadata.length > 0) {
-    lines.push("links:");
-    for (const link of linkMetadata) {
-      lines.push(`  - url: ${link.url}`);
-      lines.push(`    type: ${link.type}`);
-      if (link.owner) lines.push(`    owner: ${link.owner}`);
-      if (link.repo) lines.push(`    repo: ${link.repo}`);
-      if (link.description) lines.push(`    description: "${escapeYamlString(link.description)}"`);
-      if (link.stars !== undefined) lines.push(`    stars: ${link.stars}`);
-      if (link.language) lines.push(`    language: ${link.language}`);
-      if (link.topics && link.topics.length > 0) {
-        lines.push(`    topics: [${link.topics.map((t) => `"${t}"`).join(", ")}]`);
-      }
-      if (link.title) lines.push(`    title: "${escapeYamlString(link.title)}"`);
-      if (link.site) lines.push(`    site: ${link.site}`);
-    }
-  }
-
-  lines.push("---");
-  lines.push("");
-
-  return lines.join("\n");
-}
-
-// Escape special characters in YAML strings
-function escapeYamlString(str: string): string {
-  return str
-    .replace(/\\/g, "\\\\")
-    .replace(/"/g, '\\"')
-    .replace(/\n/g, "\\n");
+  if (hashtags.length) obj.hashtags = hashtags;
+  if (linkMetadata.length) obj.links = linkMetadata.map(link => Object.fromEntries(Object.entries(link).filter(([, value]) => value !== undefined)));
+  validateFrontmatter(obj, true);
+  return generateFrontmatterFromObject(obj);
 }
 
 // Shared filename for every article writer and bookmark link.
@@ -350,7 +162,7 @@ export async function processTweet(
   // Link resolution and media transfer are independent, each with a bounded
   // budget shared across all thread tweets being processed.
   const [textResult, localMedia] = await Promise.all([
-    processTextLinksWithMeta(tweet.text),
+    processTextLinksWithMeta(tweet.text, false, {outputDir, hints: knowledgeOf(tweet)?.urls}),
     (async (): Promise<LocalMedia[]> => {
       if (!tweet.media?.length) return [];
       if (options?.skipMedia) {
@@ -576,7 +388,8 @@ export function generateMarkdown(bookmark: ProcessedBookmark): string {
 // Generate markdown for an article and return the filename
 async function generateArticleMarkdown(
   tweet: TweetData,
-  folder?: string
+  folder?: string,
+  outputDir?: string
 ): Promise<{ filename: string; content: string } | null> {
   if (!tweet.article) return null;
 
@@ -585,10 +398,7 @@ async function generateArticleMarkdown(
   // Frontmatter — only emitted when a folder is supplied. Keeps article
   // files clean when --with-folders isn't used.
   if (folder !== undefined) {
-    lines.push("---");
-    lines.push(`folder: "${escapeYamlString(folder)}"`);
-    lines.push("---");
-    lines.push("");
+    lines.push(generateFrontmatterFromObject({ folder }));
   }
 
   // Title
@@ -609,7 +419,7 @@ async function generateArticleMarkdown(
   lines.push("");
 
   // Article text - process t.co links if any exist, unescape text
-  const articleText = await processTextLinks(tweet.text);
+  const articleText = await processTextLinks(tweet.text, false, {outputDir, hints: knowledgeOf(tweet)?.urls});
   lines.push(articleText);
 
   return {
@@ -627,14 +437,14 @@ async function extractArticlesFromTweet(
   // Write article if this tweet has one AND has real content (not just a link)
   // Bookmarks API returns article metadata but text is just t.co link - skip those
   // They'll be handled by fetchArticlesFromTweetsWithArticleLinks
-  if (tweet.article && tweet.text.length > 300) {
-    const articleResult = await generateArticleMarkdown(tweet, folder);
+  if (hasArticleBody(tweet) && !(await Bun.file(join(outputDir, ARTICLES_DIR, articleFilename(tweet))).exists())) {
+    const articleResult = await generateArticleMarkdown(tweet, folder, outputDir);
     if (articleResult) {
       await ensureArticlesDir(outputDir);
       const articlePath = join(outputDir, ARTICLES_DIR, articleResult.filename);
       if (!(await Bun.file(articlePath).exists())) {
         try {
-          await Bun.write(articlePath, articleResult.content);
+          await atomicWriteMarkdown(articlePath, articleResult.content);
           console.log(`  Saved article: ${articleResult.filename}`);
         } catch (error) {
           console.error(`  Failed to save article ${articleResult.filename}: ${error}`);
@@ -722,8 +532,9 @@ export async function writeBookmarkMarkdown(
       // If we already have OG metadata from link resolution, use it for articles
       // For GitHub, we need to fetch from the API
       const metadata = await getMetadataWithCache(outputDir, url, async (u) => {
-        if (resolved.ogMetadata && detectLinkType(u) === "article") {
-          return { ...resolved.ogMetadata, url: u, type: "article" };
+        const type = detectLinkType(u);
+        if (resolved.ogMetadata && (type === "article" || type === "youtube")) {
+          return { ...resolved.ogMetadata, url: u, type };
         }
         return extractLinkMetadata(u);
       });
@@ -765,7 +576,8 @@ export async function writeBookmarkMarkdown(
   }
 
   // Write file
-  await Bun.write(filepath, frontmatter + body);
+  validateFrontmatter(parseFrontmatter(frontmatter).frontmatter, true);
+  await atomicWriteMarkdown(filepath, frontmatter + body);
 
   // Extract articles from all tweets (original, thread, replies) and their quoted tweets
   // Skip if we're only updating frontmatter
@@ -788,13 +600,8 @@ export async function writeArticleFromTweet(
   outputDir: string,
   folder?: string
 ): Promise<string | null> {
-  if (!tweet.article) return null;
-
-  const articleResult = await generateArticleMarkdown(tweet, folder);
-  if (!articleResult) return null;
-
-  await ensureArticlesDir(outputDir);
-  const articlePath = join(outputDir, ARTICLES_DIR, articleResult.filename);
+  if (!hasArticleBody(tweet)) return null;
+  const articlePath = join(outputDir, ARTICLES_DIR, articleFilename(tweet));
 
   // Check if already exists. First writer wins for folder inheritance —
   // if the same source tweet is referenced from two bookmarks in different
@@ -803,8 +610,12 @@ export async function writeArticleFromTweet(
     return null;
   }
 
+  const articleResult = await generateArticleMarkdown(tweet, folder, outputDir);
+  if (!articleResult) return null;
+  await ensureArticlesDir(outputDir);
+
   try {
-    await Bun.write(articlePath, articleResult.content);
+    await atomicWriteMarkdown(articlePath, articleResult.content);
     return articleResult.filename;
   } catch (error) {
     console.error(`  Failed to save article ${articleResult.filename}: ${error}`);

@@ -1,6 +1,7 @@
 import { join, basename, resolve } from "path";
 import { mediaWork, videoWork } from "./network-work";
-import { mkdir } from "fs/promises";
+import { mkdir, rename, unlink } from "fs/promises";
+import { randomUUID } from "crypto";
 import type { LocalMedia } from "./types";
 
 // TweetMedia type from bird (not exported from main entry)
@@ -82,8 +83,15 @@ async function downloadOne(item: TweetMedia, outputDir: string): Promise<LocalMe
           signal: AbortSignal.timeout(60000),
         });
         if (!response.ok) throw new Error(`Failed to download media: ${url} (${response.status})`);
-        const buffer = await response.arrayBuffer();
-        await Bun.write(fullPath, buffer);
+        // Stream the body straight to disk, then rename into place so a failed
+        // transfer never leaves a partial file that the exists() check skips.
+        const temporary = `${fullPath}.${randomUUID()}.tmp`;
+        try {
+          await Bun.write(temporary, response);
+          await rename(temporary, fullPath);
+        } finally {
+          await unlink(temporary).catch(() => {});
+        }
       });
       const video = (item.type === "video" || item.type === "animated_gif") && item.videoUrl;
       pending = video ? videoWork(transfer) : transfer();

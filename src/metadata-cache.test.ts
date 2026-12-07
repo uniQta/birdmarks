@@ -132,4 +132,17 @@ describe("metadata-cache", () => {
       expect(result).toBeNull();
     });
   });
+
+test("simultaneous metadata lookups share one fetch", async () => {
+  let count = 0;
+  const fetcher = async (url: string) => {count++; await Bun.sleep(1); return {url, type: "article" as const, title: "Title"};};
+  const [a,b] = await Promise.all([getMetadataWithCache(tempDir, "https://example.org", fetcher), getMetadataWithCache(tempDir, "https://example.org", fetcher)]);
+  expect(a).toEqual(b); expect(count).toBe(1);
+  expect((await Bun.file(join(tempDir, "metadata-cache.json")).json())["https://example.org"]).toBeDefined();
+});
+test("failed metadata fetches release their in-flight entry", async () => {
+  await expect(getMetadataWithCache(tempDir, "https://example.org", async () => {throw Error("temporary");})).rejects.toThrow("temporary");
+  expect(await getMetadataWithCache(tempDir, "https://example.org", async url => ({url, type: "article", title: "Retry"}))).toHaveProperty("title", "Retry");
+});
+
 });

@@ -110,6 +110,7 @@ export interface ExportError {
 // Config for the exporter
 export interface ExporterConfig {
   outputDir: string;
+  emitExport?: (filename: string, tweet: TweetData) => Promise<void>;
   quoteDepth: number;
   includeReplies: boolean;
   maxPages?: number; // Limit pages per run (undefined = unlimited)

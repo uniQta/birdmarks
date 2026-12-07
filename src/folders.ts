@@ -2,7 +2,7 @@ import { join } from "path";
 import type { BirdmarksTwitterClient } from "./folders-client";
 import type { BookmarkFolder, FolderMapBuildState } from "./types";
 import { loadState, saveState } from "./state";
-import { parseFrontmatter, mergeFrontmatter } from "./markdown";
+import { parseFrontmatter, mergeFrontmatter, generateFrontmatterFromObject, atomicWriteMarkdown } from "./markdown";
 
 export const UNLABELED = "unlabeled";
 
@@ -261,9 +261,9 @@ export async function backfillFolderField(
 
     // Only rewrite the bookmark if the folder is missing or different
     if (existing.folder !== folder) {
-      const synthetic = `---\nfolder: "${folder}"\n---\n`;
+      const synthetic = generateFrontmatterFromObject({ folder });
       const newFrontmatter = mergeFrontmatter({ ...existing, folder }, synthetic);
-      await Bun.write(filepath, newFrontmatter + body);
+      await atomicWriteMarkdown(filepath, newFrontmatter + body);
     }
 
     if (folder === UNLABELED) counts.unlabeledBookmarks++;
@@ -286,9 +286,9 @@ export async function backfillFolderField(
     // Articles may not have any frontmatter yet — synthesize a minimal block
     const baseFm: Record<string, unknown> = existing ?? {};
     baseFm.folder = folder;
-    const synthetic = `---\nfolder: "${folder}"\n---\n`;
+    const synthetic = generateFrontmatterFromObject({ folder });
     const newFrontmatter = mergeFrontmatter(baseFm, synthetic);
-    await Bun.write(articlePath, newFrontmatter + body);
+    await atomicWriteMarkdown(articlePath, newFrontmatter + body);
     counts.taggedArticles++;
   }
 

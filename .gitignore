@@ -5,6 +5,7 @@ node_modules
 out
 dist
 *.tgz
+/birdmarks
 
 # code coverage
 coverage

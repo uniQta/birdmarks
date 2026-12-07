@@ -3,6 +3,30 @@
 import { parseOGTags } from "./metadata";
 import { linkWork } from "./network-work";
 import type { LinkMetadata, ResolvedUrl } from "./types";
+import type { UrlHint } from "./tweet-knowledge";
+import { getCachedMetadata } from "./metadata-cache";
+import { resolve } from "path";
+
+export interface LinkOptions { outputDir?: string; hints?: UrlHint[] }
+interface LinkSession {
+  resolutions: Map<string, Promise<ResolvedLink>>;
+  pages: Map<string, Promise<PageContent>>;
+}
+const sessions = new Map<string, LinkSession>();
+function sessionFor(dir: string): LinkSession {
+  const key = resolve(dir);
+  let session = sessions.get(key);
+  if (!session) {
+    session = {resolutions: new Map(), pages: new Map()}; sessions.set(key, session);
+    if (sessions.size > 8) sessions.delete(sessions.keys().next().value!);
+  }
+  return session;
+}
+export function resetLinkSession(dir: string): void { sessions.delete(resolve(dir)); }
+function boundedSet<T>(map: Map<string, T>, key: string, value: T): void {
+  map.set(key, value);
+  if (map.size > 512) map.delete(map.keys().next().value!);
+}
 
 interface ResolvedLink {
   originalUrl: string;
@@ -20,6 +44,7 @@ const TWITTER_MEDIA_URL_REGEX = /https?:\/\/(twitter\.com|x\.com)\/[^\s]*\/(phot
 
 // Check if a URL is a twitter media URL (photo/video)
 function isTwitterMediaUrl(url: string): boolean {
+  TWITTER_MEDIA_URL_REGEX.lastIndex = 0;
   return TWITTER_MEDIA_URL_REGEX.test(url);
 }
 
@@ -37,11 +62,34 @@ export function extractTwitterArticleId(url: string): string | undefined {
   return match?.[2];
 }
 
-export async function resolveLink(url: string): Promise<ResolvedLink> {
+export async function resolveLink(url: string, options: LinkOptions = {}): Promise<ResolvedLink> {
+  const hint = options.hints?.find(item => item.url === url);
+  const session = options.outputDir ? sessionFor(options.outputDir) : undefined;
+  const key = `${url}\n${hint?.expandedUrl ?? ""}`;
+  let pending = session?.resolutions.get(key);
+  if (!pending) {
+    pending = resolveLinkUncached(url, options, hint);
+    if (session) boundedSet(session.resolutions, key, pending);
+  }
+  return pending;
+}
+
+async function resolveLinkUncached(url: string, options: LinkOptions, hint?: UrlHint): Promise<ResolvedLink> {
   const result: ResolvedLink = {
     originalUrl: url,
     resolvedUrl: url,
   };
+
+  // Ellipsized text is not a usable short URL. Leave it visible without
+  // issuing the same doomed HEAD/GET requests on every occurrence.
+  if (/(?:\.{3}|…)\/?$/.test(url)) return result;
+  if (hint && /^https?:\/\//.test(hint.expandedUrl)) {
+    result.resolvedUrl = hint.expandedUrl;
+    if (hint.media || isTwitterMediaUrl(hint.expandedUrl)) return result;
+    const content = await fetchPageContent(hint.expandedUrl, options.outputDir);
+    result.title = content.title; result.ogMetadata = content.ogMetadata;
+    return result;
+  }
 
   try {
     // Use HEAD request to follow redirects
@@ -55,7 +103,7 @@ export async function resolveLink(url: string): Promise<ResolvedLink> {
 
     // If it's a different URL, fetch content (title + OG metadata)
     if (response.url !== url && response.ok) {
-      const content = await fetchPageContent(response.url);
+      const content = await fetchPageContent(response.url, options.outputDir);
       result.title = content.title;
       result.ogMetadata = content.ogMetadata;
     }
@@ -71,7 +119,7 @@ export async function resolveLink(url: string): Promise<ResolvedLink> {
       result.resolvedUrl = response.url;
 
       if (response.ok) {
-        const content = await fetchPageContent(response.url);
+        const content = await fetchPageContent(response.url, options.outputDir);
         result.title = content.title;
         result.ogMetadata = content.ogMetadata;
       }
@@ -88,8 +136,20 @@ interface PageContent {
   ogMetadata?: LinkMetadata;
 }
 
-async function fetchPageContent(url: string): Promise<PageContent> {
+async function fetchPageContent(url: string, outputDir?: string): Promise<PageContent> {
+  const session = outputDir ? sessionFor(outputDir) : undefined;
+  let pending = session?.pages.get(url);
+  if (!pending) {
+    pending = fetchPageContentUncached(url, outputDir);
+    if (session) boundedSet(session.pages, url, pending);
+  }
+  return pending;
+}
+
+async function fetchPageContentUncached(url: string, outputDir?: string): Promise<PageContent> {
   try {
+    const cached = outputDir ? await getCachedMetadata(outputDir, url) : null;
+    if (cached?.title) return {title: cached.title, ogMetadata: cached};
     const response = await fetch(url, {
       method: "GET",
       redirect: "follow",
@@ -101,7 +161,7 @@ async function fetchPageContent(url: string): Promise<PageContent> {
       },
     });
 
-    if (!response.ok) return {};
+    if (!response.ok) return {ogMetadata: {url, type: "article"}};
 
     // Read the page content
     const html = await response.text();
@@ -152,12 +212,12 @@ export interface ProcessTextResult {
   resolvedUrls: ResolvedUrl[]; // All resolved URLs for metadata extraction
 }
 
-export async function processTextLinks(text: string, skipLinkResolution: boolean = false): Promise<string> {
-  const result = await processTextLinksWithMeta(text, skipLinkResolution);
+export async function processTextLinks(text: string, skipLinkResolution: boolean = false, options?: LinkOptions): Promise<string> {
+  const result = await processTextLinksWithMeta(text, skipLinkResolution, options);
   return result.text;
 }
 
-export async function processTextLinksWithMeta(text: string, skipLinkResolution: boolean = false): Promise<ProcessTextResult> {
+export async function processTextLinksWithMeta(text: string, skipLinkResolution: boolean = false, options?: LinkOptions): Promise<ProcessTextResult> {
   // First unescape
   let processed = unescapeText(text);
   const linkedStatusIds: string[] = [];
@@ -191,9 +251,10 @@ export async function processTextLinksWithMeta(text: string, skipLinkResolution:
   const uniqueUrls = [...new Set(urls)];
 
   // Fetch concurrently, then apply replacements in original order.
-  const resolutions = await Promise.all(uniqueUrls.map(url => linkWork(() => resolveLink(url))));
+  const resolutions = await Promise.all(uniqueUrls.map(url => linkWork(() => resolveLink(url, options))));
   for (const [index, url] of uniqueUrls.entries()) {
     const resolved = resolutions[index]!;
+    if (/(?:\.{3}|…)\/?$/.test(url)) continue;
 
     // Reset regex state (global flag issue)
     TWITTER_MEDIA_URL_REGEX.lastIndex = 0;

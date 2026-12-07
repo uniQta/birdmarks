@@ -19,6 +19,7 @@ const CACHE_TTL_DAYS = 7;
 let memoryCache: MetadataCache = {};
 let cacheLoaded = false;
 let outputDir: string | null = null;
+const pendingMetadata = new Map<string, Promise<LinkMetadata>>();
 
 // Load cache from disk
 async function loadCache(dir: string): Promise<MetadataCache> {
@@ -104,7 +105,16 @@ export async function getMetadataWithCache(
   }
 
   // Fetch and cache
-  const metadata = await fetcher(url);
-  await cacheMetadata(dir, url, metadata);
-  return metadata;
+  const key = `${dir}\n${url}`;
+  let pending = pendingMetadata.get(key);
+  if (!pending) {
+    pending = (async () => {
+      const metadata = await fetcher(url);
+      await cacheMetadata(dir, url, metadata);
+      return metadata;
+    })();
+    pendingMetadata.set(key, pending);
+  }
+  try { return await pending; }
+  finally { if (pendingMetadata.get(key) === pending) pendingMetadata.delete(key); }
 }

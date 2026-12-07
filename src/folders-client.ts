@@ -17,7 +17,7 @@
 //   6. Copy the `features=` query param (URL-decoded JSON) into
 //      BOOKMARK_FOLDERS_FEATURES below
 // ──────────────────────────────────────────────────────────────────────────
-import { TwitterClient } from "@steipete/bird";
+import { ThreadAwareTwitterClient } from "./thread-client";
 import type { BookmarkFolder } from "./types";
 
 // queryId for BookmarkFoldersSlice. Source: trevorhobenshield/twitter-api-client.
@@ -77,7 +77,7 @@ const BOOKMARK_FOLDERS_FEATURES: Record<string, boolean> = {
   graphql_timeline_v2_bookmark_timeline: true,
 };
 
-export class BirdmarksTwitterClient extends TwitterClient {
+export class BirdmarksTwitterClient extends ThreadAwareTwitterClient {
   // Lists all bookmark folders for the current user. Returns an empty array
   // if the user has no folders (or no Premium subscription).
   // Throws on rate limit, auth failure, or schema rejection.

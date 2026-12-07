@@ -51,19 +51,19 @@ describe("generateFrontmatter with folder", () => {
   test("emits folder field when supplied", () => {
     const bookmark = makeProcessedBookmark("1");
     const fm = generateFrontmatter(bookmark, [], "Travel");
-    expect(fm).toContain('folder: "Travel"');
+    expect(parseFrontmatter(fm).frontmatter?.folder).toBe("Travel");
   });
 
   test("emits unlabeled when supplied as folder", () => {
     const bookmark = makeProcessedBookmark("1");
     const fm = generateFrontmatter(bookmark, [], "unlabeled");
-    expect(fm).toContain('folder: "unlabeled"');
+    expect(parseFrontmatter(fm).frontmatter?.folder).toBe("unlabeled");
   });
 
   test("emits non-ASCII folder names quoted correctly", () => {
     const bookmark = makeProcessedBookmark("1");
     const fm = generateFrontmatter(bookmark, [], "光");
-    expect(fm).toContain('folder: "光"');
+    expect(parseFrontmatter(fm).frontmatter?.folder).toBe("光");
   });
 
   test("folder round-trips through parseFrontmatter", () => {
@@ -109,7 +109,7 @@ Body.
     expect(stats.taggedBookmarks).toBe(1);
     expect(stats.unlabeledBookmarks).toBe(0);
     const updated = await Bun.file(path).text();
-    expect(updated).toContain('folder: "Travel"');
+    expect(parseFrontmatter(updated).frontmatter?.folder).toBe("Travel");
     expect(updated).toContain("Body.");
   });
 
@@ -129,7 +129,7 @@ Body.
 
     expect(stats.unlabeledBookmarks).toBe(1);
     const updated = await Bun.file(path).text();
-    expect(updated).toContain('folder: "unlabeled"');
+    expect(parseFrontmatter(updated).frontmatter?.folder).toBe("unlabeled");
   });
 
   test("skips files without frontmatter", async () => {
@@ -167,7 +167,7 @@ Some text.
     expect(stats.taggedBookmarks).toBe(1);
     expect(stats.taggedArticles).toBe(1);
     const updated = await Bun.file(join(articleDir, "Article-Title.md")).text();
-    expect(updated).toContain('folder: "Travel"');
+    expect(parseFrontmatter(updated).frontmatter?.folder).toBe("Travel");
   });
 
   test("propagates folders through date-folder links to ID-named articles", async () => {
@@ -178,7 +178,7 @@ Some text.
     await Bun.write(article, "# Article\n\nBody\n");
     const stats = await backfillFolderField(tempDir, { [id]: "Travel" }, { useDateFolders: true });
     expect(stats.taggedArticles).toBe(1);
-    expect(await Bun.file(article).text()).toContain('folder: "Travel"');
+    expect(parseFrontmatter(await Bun.file(article).text()).frontmatter?.folder).toBe("Travel");
   });
 
   test("first-folder-wins for articles linked from two bookmarks", async () => {
@@ -214,7 +214,7 @@ date: 2025-01-16
     const updated = await Bun.file(join(tempDir, "articles/Shared.md")).text();
     // Bun.Glob does not guarantee order across filesystems, so accept either,
     // but assert exactly one was chosen (no folder list).
-    const matched = updated.match(/folder: "(FolderA|FolderB)"/);
+    const matched = updated.match(/folder: (FolderA|FolderB)/);
     expect(matched).not.toBeNull();
   });
 });

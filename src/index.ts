@@ -1,8 +1,9 @@
 import { resolve } from "path";
-import { mkdir } from "fs/promises";
+import { appendFile, mkdir } from "fs/promises";
 import { resolveCredentials } from "@steipete/bird";
 import { exportBookmarks, exportSingleTweet, exportBookmarksRebuild, backfillFolders } from "./exporter";
 import { BirdmarksTwitterClient } from "./folders-client";
+import { ExportOutputError, exportJson, parseFieldSelection, type FieldSelection } from "./export-output";
 import type { ExporterConfig } from "./types";
 
 async function main() {
@@ -25,6 +26,8 @@ async function main() {
   let refreshFolders = false;
   let backfillFoldersMode = false;
   let verifyUser: string | undefined;
+  let jsonOutput: true | FieldSelection | undefined;
+  let jsonFile: string | undefined;
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
@@ -72,6 +75,15 @@ async function main() {
     } else if (arg === "--verify-user") {
       const val = args[++i];
       if (val) verifyUser = val.replace(/^@/, "");
+    } else if (arg === "--json") {
+      const selection = args[i + 1];
+      jsonOutput = selection?.trimStart().startsWith("{") ? parseFieldSelection(args[++i]!) : true;
+    } else if (arg.startsWith("--json=")) {
+      jsonOutput = parseFieldSelection(arg.slice("--json=".length));
+    } else if (arg === "--json-output") {
+      const filename = args[++i];
+      if (!filename || filename.startsWith("-")) throw new Error("--json-output requires a file path");
+      jsonFile = resolve(filename);
     } else if (arg === "-h" || arg === "--help") {
       printHelp();
       process.exit(0);
@@ -89,6 +101,9 @@ async function main() {
   // Resolve output directory
   outputDir = resolve(outputDir);
 
+  const selection = jsonOutput ?? (jsonFile ? true : undefined);
+  if (jsonFile) await appendFile(jsonFile, "", { mode: 0o600 });
+  else if (selection) console.log = console.error.bind(console);
   console.log(`Output directory: ${outputDir}`);
   console.log(`Quote depth: ${quoteDepth}`);
   console.log(`Include replies: ${includeReplies}`);
@@ -161,6 +176,23 @@ async function main() {
   // Run export
   const config: ExporterConfig = {
     outputDir,
+    emitExport: selection ? async (filename, tweet) => {
+      const line = exportJson(filename, tweet, selection) + "\n";
+      try {
+        if (jsonFile) await appendFile(jsonFile, line, { mode: 0o600 });
+        else await new Promise<void>((resolve, reject) => {
+          process.stdout.write(line, error => {
+            if (error) reject(error);
+            else resolve();
+          });
+        });
+      } catch (cause) {
+        // The Markdown already exists. Let the caller recover this one record.
+        const token = process.env.BIRDMARKS_EXPORT_RECOVERY_TOKEN;
+        console.error("Export JSON recovery: " + (token ? token + " " : "") + line.trimEnd());
+        throw new ExportOutputError(`Could not write export JSON for ${filename}`, { cause });
+      }
+    } : undefined,
     quoteDepth,
     includeReplies,
     maxPages,
@@ -287,6 +319,8 @@ Options:
   --quote-depth <n>    Maximum depth for quoted tweets (default: 3, -1 for unlimited)
   --cookie-source <s>  Browser to get cookies from: safari, chrome, firefox
   --verify-user <h>    Exit with error if logged-in user doesn't match handle
+  --json [fields]      Emit one JSON record per written post. Optionally select fields with a JSON object.
+  --json-output <file> Append JSON records to a file instead of stdout (implies --json).
   -h, --help           Show this help message
 
 Examples:

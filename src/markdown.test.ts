@@ -110,7 +110,7 @@ describe("generateFrontmatter", () => {
     expect(result).toContain("---");
     expect(result).toContain('id: "123456789"');
     expect(result).toContain("author: testuser");
-    expect(result).toContain('author_name: "Test User"');
+    expect(parseFrontmatter(result).frontmatter?.author_name).toBe("Test User");
     expect(result).toContain("date: 2026-01-29");
     expect(result).toContain("url: https://twitter.com/testuser/status/123456789");
   });
@@ -173,12 +173,12 @@ describe("generateFrontmatter", () => {
   test("includes quoted_tweet when present", () => {
     const bookmark = createMockBookmark({
       originalTweet: createMockTweet({
-        processedQuotedTweet: createMockTweet({ id: "quoted123" }),
+        processedQuotedTweet: createMockTweet({ id: "987654321" }),
       }),
     });
     const result = generateFrontmatter(bookmark, []);
 
-    expect(result).toContain('quoted_tweet: "quoted123"');
+    expect(result).toContain('quoted_tweet: "987654321"');
   });
 
   test("extracts hashtags from original tweet text (not processedText)", () => {
@@ -216,10 +216,10 @@ describe("generateFrontmatter", () => {
     expect(result).toContain("    type: github");
     expect(result).toContain("    owner: anthropics");
     expect(result).toContain("    repo: claude-code");
-    expect(result).toContain('    description: "CLI for Claude"');
+    expect(parseFrontmatter(result).frontmatter?.links).toMatchObject([{ description: "CLI for Claude" }]);
     expect(result).toContain("    stars: 12345");
     expect(result).toContain("    language: TypeScript");
-    expect(result).toContain('    topics: ["cli", "ai"]');
+    expect(parseFrontmatter(result).frontmatter?.links).toMatchObject([{ topics: ["cli", "ai"] }]);
   });
 
   test("includes article link metadata", () => {
@@ -238,8 +238,8 @@ describe("generateFrontmatter", () => {
     expect(result).toContain("links:");
     expect(result).toContain("  - url: https://example.com/article");
     expect(result).toContain("    type: article");
-    expect(result).toContain('    title: "Article Title"');
-    expect(result).toContain('    description: "Meta description"');
+    expect(parseFrontmatter(result).frontmatter?.links).toMatchObject([{ title: "Article Title" }]);
+    expect(parseFrontmatter(result).frontmatter?.links).toMatchObject([{ description: "Meta description" }]);
     expect(result).toContain("    site: example.com");
   });
 
@@ -283,7 +283,7 @@ describe("generateFrontmatter", () => {
     const bookmark = createMockBookmark({
       originalTweet: createMockTweet({
         text: "#tag1 #tag2",
-        processedQuotedTweet: createMockTweet({ id: "qt123" }),
+        processedQuotedTweet: createMockTweet({ id: "987654321" }),
         localMedia: [{ type: "photo", localPath: "x", originalUrl: "y" }],
       }),
       threadTweets: [createMockTweet()],
