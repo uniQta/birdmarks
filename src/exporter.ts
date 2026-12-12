@@ -17,6 +17,7 @@ import { ArticleFetchContext } from "./article-fetch";
 import { hasArticleBody } from "./article-content";
 import { quoteChainAvailable, type KnowledgeClient } from "./tweet-knowledge";
 import { resetLinkSession } from "./links";
+import { isRateLimitError } from "./rate-limit";
 import { processTweet, writeBookmarkMarkdown, writeArticleFromTweet, generateRepliesSection } from "./markdown";
 import { ensureAssetsDir } from "./media";
 import { BirdmarksTwitterClient } from "./folders-client";
@@ -56,16 +57,6 @@ class RateLimitError extends Error {
     super(`Rate limited during ${context}`);
     this.name = "RateLimitError";
   }
-}
-
-// Check if an error is a rate limit error
-function isRateLimitError(error: unknown): boolean {
-  const errorMessage = error instanceof Error ? error.message : String(error);
-  return (
-    errorMessage.includes("rate") ||
-    errorMessage.includes("429") ||
-    errorMessage.includes("Too Many")
-  );
 }
 
 // Wrap any client call - throws RateLimitError on rate limit

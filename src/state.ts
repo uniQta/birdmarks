@@ -156,6 +156,26 @@ export async function bookmarkExists(
   return await Bun.file(filepath).exists();
 }
 
+// Glob pattern for a bookmark file by tweet ID. The date prefix narrows the scan.
+function bookmarkGlobPattern(
+  tweetId: string,
+  createdAt?: string,
+  useDateFolders?: boolean
+): string {
+  if (!createdAt) {
+    // Without date, need to search more broadly
+    return useDateFolders ? `*/*-${tweetId}.md` : `*-${tweetId}.md`;
+  }
+  const date = new Date(createdAt);
+  if (useDateFolders) {
+    const folder = getDateFolder(createdAt);
+    const day = String(date.getUTCDate()).padStart(2, "0");
+    return `${folder}/${day}-*-${tweetId}.md`;
+  }
+  const datePart = date.toISOString().split("T")[0] ?? "unknown-date";
+  return `${datePart}-*-${tweetId}.md`;
+}
+
 // Check if bookmark exists by date + tweet ID (handles username changes, fast lookup)
 export async function bookmarkExistsById(
   outputDir: string,
@@ -163,24 +183,7 @@ export async function bookmarkExistsById(
   createdAt?: string,
   useDateFolders?: boolean
 ): Promise<boolean> {
-  // Use date prefix to narrow search if available
-  let pattern: string;
-  if (createdAt) {
-    const date = new Date(createdAt);
-    if (useDateFolders) {
-      const folder = getDateFolder(createdAt);
-      const day = String(date.getUTCDate()).padStart(2, "0");
-      pattern = `${folder}/${day}-*-${tweetId}.md`;
-    } else {
-      const datePart = date.toISOString().split("T")[0] ?? "unknown-date";
-      pattern = `${datePart}-*-${tweetId}.md`;
-    }
-  } else {
-    // Without date, need to search more broadly
-    pattern = useDateFolders ? `*/*-${tweetId}.md` : `*-${tweetId}.md`;
-  }
-
-  const glob = new Bun.Glob(pattern);
+  const glob = new Bun.Glob(bookmarkGlobPattern(tweetId, createdAt, useDateFolders));
   for await (const _ of glob.scan(outputDir)) {
     return true; // Found at least one match
   }
@@ -194,24 +197,7 @@ export async function findBookmarkPath(
   createdAt?: string,
   useDateFolders?: boolean
 ): Promise<string | null> {
-  // Use date prefix to narrow search if available
-  let pattern: string;
-  if (createdAt) {
-    const date = new Date(createdAt);
-    if (useDateFolders) {
-      const folder = getDateFolder(createdAt);
-      const day = String(date.getUTCDate()).padStart(2, "0");
-      pattern = `${folder}/${day}-*-${tweetId}.md`;
-    } else {
-      const datePart = date.toISOString().split("T")[0] ?? "unknown-date";
-      pattern = `${datePart}-*-${tweetId}.md`;
-    }
-  } else {
-    // Without date, need to search more broadly
-    pattern = useDateFolders ? `*/*-${tweetId}.md` : `*-${tweetId}.md`;
-  }
-
-  const glob = new Bun.Glob(pattern);
+  const glob = new Bun.Glob(bookmarkGlobPattern(tweetId, createdAt, useDateFolders));
   for await (const path of glob.scan(outputDir)) {
     return join(outputDir, path); // Return full path
   }

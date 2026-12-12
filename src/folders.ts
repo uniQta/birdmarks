@@ -3,6 +3,7 @@ import type { BirdmarksTwitterClient } from "./folders-client";
 import type { BookmarkFolder, FolderMapBuildState } from "./types";
 import { loadState, saveState } from "./state";
 import { parseFrontmatter, mergeFrontmatter, generateFrontmatterFromObject, atomicWriteMarkdown } from "./markdown";
+import { isRateLimitError } from "./rate-limit";
 
 export const UNLABELED = "unlabeled";
 
@@ -16,11 +17,6 @@ export class FolderRateLimitError extends Error {
     super(`Rate limited during ${context}`);
     this.name = "FolderRateLimitError";
   }
-}
-
-function isRateLimitError(error: unknown): boolean {
-  const m = error instanceof Error ? error.message : String(error);
-  return m.includes("rate") || m.includes("429") || m.includes("Too Many");
 }
 
 // Return the folder a tweet belongs to, or "unlabeled" if not found / no map.

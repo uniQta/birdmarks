@@ -108,21 +108,13 @@ async function resolveLinkUncached(url: string, options: LinkOptions, hint?: Url
       result.ogMetadata = content.ogMetadata;
     }
   } catch (error) {
-    // HEAD might be blocked, try GET with limited read
+    // HEAD might be blocked. GET the short URL once, follow the redirect and
+    // reuse that same response for the title and OG tags.
     try {
-      const response = await fetch(url, {
-        method: "GET",
-        redirect: "follow",
-        signal: AbortSignal.timeout(10000),
-      });
-
-      result.resolvedUrl = response.url;
-
-      if (response.ok) {
-        const content = await fetchPageContent(response.url, options.outputDir);
-        result.title = content.title;
-        result.ogMetadata = content.ogMetadata;
-      }
+      const content = await fetchPageContent(url, options.outputDir);
+      result.resolvedUrl = content.finalUrl ?? url;
+      result.title = content.title;
+      result.ogMetadata = content.ogMetadata;
     } catch {
       // Failed to resolve, keep original URL
     }
@@ -134,6 +126,7 @@ async function resolveLinkUncached(url: string, options: LinkOptions, hint?: Url
 interface PageContent {
   title?: string;
   ogMetadata?: LinkMetadata;
+  finalUrl?: string; // URL after redirects, when a request was made
 }
 
 async function fetchPageContent(url: string, outputDir?: string): Promise<PageContent> {
@@ -149,7 +142,7 @@ async function fetchPageContent(url: string, outputDir?: string): Promise<PageCo
 async function fetchPageContentUncached(url: string, outputDir?: string): Promise<PageContent> {
   try {
     const cached = outputDir ? await getCachedMetadata(outputDir, url) : null;
-    if (cached?.title) return {title: cached.title, ogMetadata: cached};
+    if (cached?.title) return {title: cached.title, ogMetadata: cached, finalUrl: cached.url};
     const response = await fetch(url, {
       method: "GET",
       redirect: "follow",
@@ -161,7 +154,7 @@ async function fetchPageContentUncached(url: string, outputDir?: string): Promis
       },
     });
 
-    if (!response.ok) return {ogMetadata: {url, type: "article"}};
+    if (!response.ok) return {ogMetadata: {url, type: "article"}, finalUrl: response.url};
 
     // Read the page content
     const html = await response.text();
@@ -176,7 +169,7 @@ async function fetchPageContentUncached(url: string, outputDir?: string): Promis
     // Extract OG metadata while we have the HTML (single request optimization)
     const ogMetadata = parseOGTags(url, html, "article");
 
-    return { title, ogMetadata };
+    return { title, ogMetadata, finalUrl: response.url };
   } catch {
     // Failed to fetch content
   }

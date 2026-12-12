@@ -1,20 +1,11 @@
 import type { TwitterClient, TweetData } from "@steipete/bird";
 import { takeThreadSnapshot } from "./thread-client";
 import type { KnowledgeClient } from "./tweet-knowledge";
+import { isRateLimitError } from "./rate-limit";
 
 export interface ThreadResult {
   threadTweets: TweetData[]; // Author's continuation chain (not including original)
   replies: TweetData[]; // Other users' top-level replies
-}
-
-// Check if an error is a rate limit error
-function isRateLimitError(error: unknown): boolean {
-  const errorMessage = error instanceof Error ? error.message : String(error);
-  return (
-    errorMessage.includes("rate") ||
-    errorMessage.includes("429") ||
-    errorMessage.includes("Too Many")
-  );
 }
 
 export async function expandThread(
