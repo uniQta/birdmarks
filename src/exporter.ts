@@ -350,7 +350,17 @@ export async function exportSingleTweet(
 
   const tweet = tweetResult.tweet;
   console.log(`Got tweet by @${tweet.author.username}: ${tweet.text.slice(0, 50)}...`);
+  const filename = await exportFetchedBookmark(client, tweet, config, folder);
+  return { success: true, filename };
+}
 
+// A caller that already fetched the timeline can preserve bookmarkedAt and avoid getTweet.
+export async function exportFetchedBookmark(
+  client: BirdmarksTwitterClient,
+  tweet: TweetData,
+  config: ExporterConfig,
+  folder?: string,
+): Promise<string> {
   // Process like a bookmark
   console.log("Processing tweet (expanding thread, fetching media, etc.)...");
   const processed = await processBookmark(client, tweet, config);
@@ -374,7 +384,7 @@ export async function exportSingleTweet(
     await fetchArticlesFromTweetsWithArticleLinks(client, tweetsWithArticleLinks, config, folder, articleContext);
   }
 
-  return { success: true, filename };
+  return filename;
 }
 
 export async function exportBookmarks(
